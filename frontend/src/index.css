@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+/* The DualVel palette: white and gold, flat, no gradients. Carried over from the original app. */
+@theme {
+  --color-gold: #c9a13b;        /* fills: buttons, active states */
+  --color-gold-hover: #b88f2c;
+  --color-gold-ink: #8a6914;    /* gold text on white, AA contrast */
+  --color-gold-tint: #faf5e6;   /* quiet gold wash */
+  --color-gold-line: #ecdcaa;   /* gold borders */
+  --color-ink: #1c1a14;         /* text on gold */
+  --color-salt: #f4f3ef;        /* the canvas around the white panels */
+  --color-surface: #ffffff;
+  --color-soft: #f6f5f1;        /* fields, tracks, table heads */
+  --color-track: #eeebe4;
+  --color-text: #1f1d18;
+  --color-text-soft: #4a463c;
+  --color-line: #ebe7de;
+  --color-line-soft: #f2efe8;
+  --color-line-strong: #ddd7ca;
+  --color-muted: #7a7466;
+  --color-placeholder: #a8a294;
+  --color-danger: #c0392b;
+  --color-danger-tint: #fdf0ee;
+  --color-ok: #15803d;
+  --color-ok-tint: #ebf7ef;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+
+  --animate-pop-in: pop-in 0.18s ease-out;
+  @keyframes pop-in {
+    from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  }
+}
+
+@layer base {
+  html { -webkit-font-smoothing: antialiased; }
+  body {
+    @apply bg-salt font-sans text-[14px] text-text;
+  }
+  h1, h2, h3 { @apply font-display; }
+  b, strong { @apply font-semibold; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--color-gold); outline-offset: 2px; }
+}
+
+@layer components {
+  .input {
+    @apply h-11 w-full min-w-0 rounded-xl border border-line bg-surface px-3.5 text-[14px] text-text
+      transition-[border-color,box-shadow] placeholder:text-placeholder hover:border-line-strong
+      focus:border-gold focus:shadow-[0_0_0_3px_rgba(201,161,59,0.18)] focus:outline-none
+      disabled:bg-soft disabled:text-muted;
+  }
+  textarea.input { @apply h-auto min-h-16 resize-y py-2.5; }
+  select.input { @apply cursor-pointer pr-8; }
+  .input-pill { @apply rounded-full; }
+  .label { @apply mb-1.5 block text-[12.5px] font-semibold text-text-soft; }
+  .card { @apply rounded-[18px] border border-line bg-surface p-5; }
+  .muted { @apply text-[13px] text-muted; }
+
+  /* keep browser autofill from tinting fields */
+  .input:-webkit-autofill {
+    -webkit-text-fill-color: var(--color-text);
+    -webkit-box-shadow: 0 0 0 100px #fff inset;
+  }
+}
+
+/* tables share one look: soft rounded header, quiet row lines */
+.data-table { @apply w-full border-separate border-spacing-0 text-[14px]; }
+.data-table th {
+  @apply bg-soft px-3 py-2.5 text-left text-[12px] font-semibold whitespace-nowrap text-muted;
+}
+.data-table th:first-child { @apply rounded-l-[10px]; }
+.data-table th:last-child { @apply rounded-r-[10px]; }
+.data-table td { @apply border-b border-line-soft px-3 py-3 align-middle; }
+.data-table tbody tr:last-child td { @apply border-b-0; }
+.data-table tbody tr:hover td { background: #fbfaf7; }
+.data-table tr.clickable { @apply cursor-pointer; }
+.data-table tr.clickable:hover b { @apply text-gold-ink; }
+
+.no-scrollbar { scrollbar-width: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; }

@@ -1,0 +1,27 @@
+[Unit]
+Description=DualVel API (gunicorn + uvicorn workers)
+After=network-online.target mongod.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dualvel
+Group=dualvel
+WorkingDirectory=/srv/dualvel/current/backend
+EnvironmentFile=/srv/dualvel/shared/backend.env
+ExecStart=/srv/dualvel/venv/bin/gunicorn -c gunicorn.conf.py app.main:app
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=30
+
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/srv/dualvel/shared/uploads
+
+[Install]
+WantedBy=multi-user.target

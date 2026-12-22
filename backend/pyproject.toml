@@ -1,0 +1,14 @@
+[project]
+name = "dualvel-api"
+version = "1.0.0"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 130
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+# B008: FastAPI's Depends() in defaults is the intended pattern.
+# B904: HTTP errors raised while handling a database error are deliberate replacements.
+ignore = ["B008", "B904"]
