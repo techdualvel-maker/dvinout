@@ -1173,8 +1173,9 @@ app.get('/api/team', requireAuth, (req, res) => {
   res.json(db.prepare('SELECT id, name, email, role FROM users WHERE active = 1 ORDER BY name').all());
 });
 
-// The sign-in page lives at /admin. Old /login.html links are sent there.
-const LOGIN_PAGE = path.join(__dirname, 'public', 'login.html');
+// The sign-in page lives at /admin. It is kept outside public/ because Hostinger serves that
+// folder directly, which would also keep /login.html open. Old /login.html links are sent here.
+const LOGIN_PAGE = path.join(__dirname, 'views', 'login.html');
 app.get('/admin', (req, res) => res.sendFile(LOGIN_PAGE));
 app.get('/login.html', (req, res) => res.redirect(301, '/admin'));
 
