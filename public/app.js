@@ -56,7 +56,7 @@ async function api(path, options = {}) {
     ...options,
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
   });
-  if (res.status === 401) { location.href = '/login.html'; throw new Error('Not logged in'); }
+  if (res.status === 401) { location.href = '/admin'; throw new Error('Not logged in'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (data.passwordChangeRequired) { location.hash = '#/password'; }
@@ -1126,5 +1126,5 @@ document.addEventListener('keydown', (e) => {
 $('#passwordBtn').onclick = () => { location.hash = '#/password'; };
 $('#logoutBtn').onclick = async () => {
   await fetch('/api/logout', { method: 'POST' });
-  location.href = '/login.html';
+  location.href = '/admin';
 };
