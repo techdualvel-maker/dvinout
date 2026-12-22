@@ -106,7 +106,9 @@ async def test_leave_overlap_approval_and_balance(client):
     res = await client.post(f"/api/leave/requests/{request_id}/decision", headers=hr["headers"],
                             json={"decision": "approve", "comment": "Enjoy"})
     assert res.status_code == 200 and res.json()["status"] == "approved"
-    balance = (await client.get("/api/leave/balance", headers=emp["headers"])).json()
+    # leave counts against the year it is taken in, which is next year when the test runs in late December
+    balance = (await client.get("/api/leave/balance", headers=emp["headers"],
+                                params={"year": monday.year})).json()
     cl = next(b for b in balance["items"] if b["leave_type"]["code"] == "CL")
     assert cl["used"] == 2 and cl["available"] == 1
     notes = (await client.get("/api/notifications", headers=emp["headers"])).json()

@@ -63,7 +63,9 @@ jobs:
   deploy:
     name: Deploy to VPS
     needs: [backend, frontend]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # The live site deploys through Hostinger's Git integration. Set the repository variable
+    # DEPLOY_TO_VPS=true (Settings → Secrets and variables → Actions → Variables) to use this job instead.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_TO_VPS == 'true'
     runs-on: ubuntu-latest
     environment: production
     steps:
