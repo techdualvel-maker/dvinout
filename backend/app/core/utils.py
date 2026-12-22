@@ -62,6 +62,13 @@ def valid_email(value: str | None) -> bool:
     return bool(value and EMAIL_RE.match(value))
 
 
+def mask_email(email: str) -> str:
+    """dualvel.official@gmail.com -> du*************@gmail.com, to show where a code went."""
+    local, _, domain = email.partition("@")
+    keep = 2 if len(local) > 3 else 1
+    return f"{local[:keep]}{'*' * max(len(local) - keep, 1)}@{domain}"
+
+
 # ---------- time ----------
 
 

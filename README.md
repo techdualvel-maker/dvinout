@@ -36,6 +36,11 @@ Open http://localhost:5173. On an empty database the sign-in page shows **First-
 the company and the first Super Admin. Everyone else is added from **People → Add employee**; they sign in
 with their email or phone and choose their own password the first time.
 
+Every sign-in, and first-time setup, asks for a 6-digit code emailed to the account's address. Set
+`SMTP_HOST`, `SMTP_USERNAME` and `SMTP_PASSWORD` in `backend/.env` to send real email (for Gmail, use a Google
+App Password; see `.env.example`). Production refuses to start without them. Locally, without `SMTP_HOST`,
+the code is printed in the API console instead.
+
 ### Tests and checks
 
 ```bash

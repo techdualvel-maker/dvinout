@@ -13,8 +13,9 @@ from app.core.security import (
     create_access_token, create_refresh_token, decode_token, hash_password, needs_rehash, new_jti,
     password_problem, sha256, verify_password,
 )
-from app.core.utils import normalize_email, normalize_phone, utcnow
+from app.core.utils import normalize_email, normalize_phone, utcnow, valid_email
 from app.models import Employee, RefreshSession, User
+from app.services import email_codes
 from app.services.audit import audit
 from app.services.company import company_settings, forget_company_settings
 from app.services.employees import create_employee_account, me_payload
@@ -32,6 +33,19 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+class CodeIn(BaseModel):
+    challenge: str = Field(min_length=20, max_length=100)
+    code: str = Field(min_length=1, max_length=20)
+
+
+class ChallengeIn(BaseModel):
+    challenge: str = Field(min_length=20, max_length=100)
+
+
+class SetupCodeIn(BaseModel):
+    email: str = Field(max_length=120)
+
+
 class SetupIn(BaseModel):
     full_name: str = Field(min_length=2, max_length=80)
     email: str
@@ -40,6 +54,9 @@ class SetupIn(BaseModel):
     confirm_password: str
     company_name: str | None = Field(default=None, max_length=80)
     timezone: str | None = None
+    # from POST /setup/code and the email it sent
+    challenge: str = Field(min_length=20, max_length=100)
+    code: str = Field(min_length=1, max_length=20)
 
 
 class ChangePasswordIn(BaseModel):
@@ -104,18 +121,43 @@ async def setup_status():
     return {"needs_setup": await User.count() == 0}
 
 
+def _setup_closed() -> AppError:
+    return AppError(403, "Setup is already complete. Ask your admin for an account.", "SETUP_CLOSED")
+
+
+@router.post("/setup/code")
+async def setup_code(body: SetupCodeIn, request: Request):
+    """Emails a code that proves the first Super Admin owns their email."""
+    if await User.count() > 0:
+        raise _setup_closed()
+    if await hit_rate_limit(f"setup-code-ip:{_client_ip(request)}", 10, 900):
+        raise AppError(429, "Too many codes requested. Wait a few minutes and try again.", "RATE_LIMITED")
+    email = normalize_email(body.email)
+    if not valid_email(email):
+        raise bad_request("Enter a valid work email.")
+    return await email_codes.start("setup", email)
+
+
 @router.post("/setup", status_code=201)
 async def first_run_setup(body: SetupIn, request: Request, response: Response):
     """Creates the first Super Admin. Works only while there are no users at all."""
     if await User.count() > 0:
-        raise AppError(403, "Setup is already complete. Ask your admin for an account.", "SETUP_CLOSED")
+        raise _setup_closed()
     if body.password != body.confirm_password:
         raise bad_request("Passwords do not match.")
+    problem = password_problem(body.password, name=body.full_name, email=normalize_email(body.email) or "")
+    if problem:
+        raise bad_request(problem)
     if body.timezone:
         try:
             ZoneInfo(body.timezone)
         except (ZoneInfoNotFoundError, ValueError):
             raise bad_request("Unknown timezone.")
+    # Everything else is checked first, so a typo elsewhere does not use up the code.
+    record = await email_codes.check(body.challenge, body.code, "setup")
+    if record["email"] != normalize_email(body.email):
+        raise bad_request("The code was sent to a different email. Send a new code to this one.", "CODE_EMAIL_MISMATCH")
+    await email_codes.mark_used(record)
     _, user, _ = await create_employee_account(
         full_name=body.full_name,
         email=body.email,
@@ -152,9 +194,31 @@ async def login(body: LoginIn, request: Request, response: Response):
     await reset_rate_limit(key)
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(body.password)
+        await user.save()
+    # The password is right; the session starts once the emailed code is entered (/login/verify).
+    return await email_codes.start("login", user.email, user.id)
+
+
+@router.post("/login/verify")
+async def verify_login(body: CodeIn, request: Request, response: Response):
+    if await hit_rate_limit(f"otp-verify-ip:{_client_ip(request)}", 60, 900):
+        raise AppError(429, "Too many attempts. Wait a few minutes and try again.", "RATE_LIMITED")
+    record = await email_codes.check(body.challenge, body.code, "login")
+    user = await User.get(record["user_id"])
+    if not user or not user.is_active:
+        raise AppError(403, "This account has been deactivated. Contact your admin.", "ACCOUNT_INACTIVE")
+    await email_codes.mark_used(record)
     user.last_login_at = utcnow()
     await user.save()
     return await _issue_tokens(user, request, response)
+
+
+@router.post("/code/resend")
+async def resend_code(body: ChallengeIn, request: Request):
+    """Emails a new code for a sign-in or setup that is waiting for one."""
+    if await hit_rate_limit(f"otp-resend-ip:{_client_ip(request)}", 20, 900):
+        raise AppError(429, "Too many codes requested. Wait a few minutes and try again.", "RATE_LIMITED")
+    return await email_codes.resend(body.challenge)
 
 
 @router.post("/refresh")

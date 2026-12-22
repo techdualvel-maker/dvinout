@@ -64,3 +64,27 @@ class CompanySettings(BaseDoc):
 
     class Settings:
         name = "company_settings"
+
+
+class EmailCode(BaseDoc):
+    """A one-time code emailed for first-run setup or a sign-in. The browser holds a random
+    challenge token that names this record; only hashes of the token and the code are stored."""
+
+    purpose: str  # "setup" | "login"
+    email: str
+    user_id: PydanticObjectId | None = None
+    challenge_hash: str
+    code_hash: str
+    expires_at: datetime
+    last_sent_at: datetime
+    sends: int = 1
+    attempts: int = 0
+    used_at: datetime | None = None
+
+    class Settings:
+        name = "email_codes"
+        indexes = [
+            IndexModel([("challenge_hash", ASCENDING)], unique=True),
+            # MongoDB deletes each record a day after it was created.
+            IndexModel([("created_at", ASCENDING)], expireAfterSeconds=86400),
+        ]

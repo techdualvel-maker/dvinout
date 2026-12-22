@@ -37,6 +37,19 @@ class Settings(BaseSettings):
     run_jobs: bool = True
     job_interval_seconds: int = 300
 
+    # Outgoing email for sign-in codes. Gmail: host smtp.gmail.com, port 587, the Gmail address
+    # as username and a Google App Password (not the account password). Port 465 uses SSL.
+    # Without a host, development prints the email to the console instead of sending it.
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    mail_from: str | None = None  # defaults to smtp_username
+
+    @property
+    def email_enabled(self) -> bool:
+        return bool(self.smtp_host)
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
@@ -48,6 +61,10 @@ class Settings(BaseSettings):
     def check(self) -> None:
         if self.is_production and (self.jwt_secret == DEV_SECRET or len(self.jwt_secret) < 32):
             raise RuntimeError("Set JWT_SECRET to a random value of at least 32 characters in production.")
+        if self.is_production and not (self.smtp_host and self.smtp_username and self.smtp_password):
+            raise RuntimeError(
+                "Set SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD in production: every sign-in needs an emailed code."
+            )
 
 
 @lru_cache

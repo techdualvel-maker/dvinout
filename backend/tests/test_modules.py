@@ -2,7 +2,7 @@ import asyncio
 from datetime import date, timedelta
 
 from app.core.permissions import Role
-from tests.conftest import make_user
+from tests.conftest import make_user, sign_in
 
 
 async def test_lead_scope_duplicates_and_single_conversion(client):
@@ -169,8 +169,8 @@ async def test_employee_admin_rules(client):
         "full_name": "New Joiner", "work_email": "joiner@example.com", "phone": "9000000001", "role": "employee"})
     assert res.status_code == 201, res.text
     created = res.json()
-    login = await client.post("/api/auth/login", json={"identifier": "9000000001", "password": created["login"]["password"]})
-    token = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    access = await sign_in(client, "9000000001", created["login"]["password"], "joiner@example.com")
+    token = {"Authorization": f"Bearer {access}"}
     # a handed-over password must be changed before anything else
     res = await client.get("/api/attendance/current", headers=token)
     assert res.status_code == 403 and res.json()["code"] == "PASSWORD_CHANGE_REQUIRED"

@@ -4,14 +4,18 @@ os.environ.setdefault("ENVIRONMENT", "test")
 os.environ.setdefault("RUN_JOBS", "false")
 os.environ.setdefault("MONGODB_DB", "dualvel_test")
 
+import re
+
 import httpx
 import pytest
 
+from app.core import cache
 from app.core.config import get_settings
 from app.core.db import close_db, connect_db
 from app.core.permissions import Role
 from app.main import app
 from app.services.employees import create_employee_account
+from app.services.mailer import outbox
 from app.services.seed import ensure_defaults
 
 PASSWORD = "Sup3r-Secret-Pass!"
@@ -29,6 +33,13 @@ async def db():
     await close_db()
 
 
+@pytest.fixture(autouse=True)
+def fresh_rate_limits():
+    """Every test signs in from the same address, so per-IP limits would trip across the suite."""
+    for key in [k for k in cache._memory if k.startswith("rl:")]:
+        cache._memory.pop(key, None)
+
+
 @pytest.fixture(scope="session")
 async def client(db):
     transport = httpx.ASGITransport(app=app)
@@ -37,6 +48,22 @@ async def client(db):
 
 
 _counter = {"n": 0}
+
+
+def last_code(email: str) -> str:
+    """The code in the latest email sent to this address."""
+    message = next(m for m in reversed(outbox) if m["To"] == email)
+    return re.search(r"\b(\d{6})\b", message.get_body(("plain",)).get_content()).group(1)
+
+
+async def sign_in(client: httpx.AsyncClient, identifier: str, password: str, email: str) -> str:
+    """Password, then the emailed code. Returns the access token."""
+    res = await client.post("/api/auth/login", json={"identifier": identifier, "password": password})
+    assert res.status_code == 200, res.text
+    challenge = res.json()["challenge"]
+    res = await client.post("/api/auth/login/verify", json={"challenge": challenge, "code": last_code(email)})
+    assert res.status_code == 200, res.text
+    return res.json()["access_token"]
 
 
 async def make_user(client: httpx.AsyncClient, role: Role = Role.EMPLOYEE, name: str | None = None) -> dict:
@@ -51,7 +78,5 @@ async def make_user(client: httpx.AsyncClient, role: Role = Role.EMPLOYEE, name:
         password=PASSWORD,
         must_change_password=False,
     )
-    res = await client.post("/api/auth/login", json={"identifier": user.email, "password": PASSWORD})
-    assert res.status_code == 200, res.text
-    token = res.json()["access_token"]
+    token = await sign_in(client, user.email, PASSWORD, user.email)
     return {"id": str(user.id), "headers": {"Authorization": f"Bearer {token}"}, "email": user.email}

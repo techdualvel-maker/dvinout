@@ -50,7 +50,14 @@ export function AuthProvider({ children }) {
     [loadMe],
   );
 
-  const login = useCallback((identifier, password) => signIn('/api/auth/login', { identifier, password }), [signIn]);
+  // The password step only emails a code: it returns { challenge, email, resend_in } for the code step.
+  const login = useCallback(
+    (identifier, password) => api('/api/auth/login', { method: 'POST', body: { identifier, password } }),
+    [],
+  );
+  const verifyLogin = useCallback((challenge, code) => signIn('/api/auth/login/verify', { challenge, code }), [signIn]);
+  const resendCode = useCallback((challenge) => api('/api/auth/code/resend', { method: 'POST', body: { challenge } }), []);
+  const sendSetupCode = useCallback((email) => api('/api/auth/setup/code', { method: 'POST', body: { email } }), []);
   const setup = useCallback((body) => signIn('/api/auth/setup', body), [signIn]);
 
   const changePassword = useCallback(
@@ -76,6 +83,9 @@ export function AuthProvider({ children }) {
       me,
       status,
       login,
+      verifyLogin,
+      resendCode,
+      sendSetupCode,
       setup,
       logout,
       changePassword,
@@ -83,7 +93,7 @@ export function AuthProvider({ children }) {
       can: (...keys) => keys.some((k) => perms.has(k)),
       isSuperAdmin: me?.role === 'super_admin',
     };
-  }, [me, status, login, setup, logout, changePassword, loadMe]);
+  }, [me, status, login, verifyLogin, resendCode, sendSetupCode, setup, logout, changePassword, loadMe]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
