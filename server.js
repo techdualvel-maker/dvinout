@@ -282,6 +282,161 @@ const cleanName = (v) => str(v, 40).replace(/\s+/g, ' ');
 const nameTaken = (table, name, exceptId = 0) =>
   !!db.prepare(`SELECT id FROM ${table} WHERE name = ? AND id != ?`).get(name, exceptId);
 
+// ---------- employee profiles ----------
+// One row per user with the HR details; name, email, phone, role and department stay on users.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS employee_profiles (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    employee_code TEXT UNIQUE COLLATE NOCASE,
+    gender TEXT,
+    date_of_birth TEXT,             -- 'YYYY-MM-DD'
+    blood_group TEXT,
+    marital_status TEXT,
+    designation TEXT,
+    date_of_joining TEXT,
+    employment_type TEXT,
+    work_location TEXT,
+    reporting_manager_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    alternate_phone TEXT,
+    personal_email TEXT,
+    current_address TEXT,
+    permanent_address TEXT,
+    emergency_name TEXT,
+    emergency_relation TEXT,
+    emergency_phone TEXT,
+    bank_account_name TEXT,
+    bank_name TEXT,
+    bank_account_number TEXT,
+    bank_ifsc TEXT,
+    bank_branch TEXT,
+    updated_at TEXT
+  );
+`);
+
+const PROFILE_OPTIONS = {
+  gender: ['Male', 'Female', 'Other'],
+  bloodGroup: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'],
+  maritalStatus: ['Single', 'Married', 'Divorced', 'Widowed'],
+  employmentType: ['Full-time', 'Part-time', 'Contract', 'Intern'],
+};
+
+// Form field → column. `required` applies when an employee is created.
+const PROFILE_FIELDS = {
+  employeeCode: { col: 'employee_code', label: 'Employee ID', max: 20 },
+  gender: { col: 'gender', label: 'Gender', options: PROFILE_OPTIONS.gender, required: true },
+  dateOfBirth: { col: 'date_of_birth', label: 'Date of birth', type: 'birth', required: true },
+  bloodGroup: { col: 'blood_group', label: 'Blood group', options: PROFILE_OPTIONS.bloodGroup },
+  maritalStatus: { col: 'marital_status', label: 'Marital status', options: PROFILE_OPTIONS.maritalStatus },
+  designation: { col: 'designation', label: 'Designation', max: 60, required: true },
+  dateOfJoining: { col: 'date_of_joining', label: 'Date of joining', type: 'date', required: true },
+  employmentType: { col: 'employment_type', label: 'Employment type', options: PROFILE_OPTIONS.employmentType, required: true },
+  workLocation: { col: 'work_location', label: 'Work location', max: 80 },
+  reportingManagerId: { col: 'reporting_manager_id', label: 'Reporting manager', type: 'user' },
+  alternatePhone: { col: 'alternate_phone', label: 'Alternate phone', type: 'phone' },
+  personalEmail: { col: 'personal_email', label: 'Personal email', type: 'email' },
+  currentAddress: { col: 'current_address', label: 'Current address', max: 300, required: true },
+  permanentAddress: { col: 'permanent_address', label: 'Permanent address', max: 300 },
+  emergencyName: { col: 'emergency_name', label: 'Emergency contact name', max: 80, required: true },
+  emergencyRelation: { col: 'emergency_relation', label: 'Emergency contact relation', max: 40 },
+  emergencyPhone: { col: 'emergency_phone', label: 'Emergency contact phone', type: 'phone', required: true },
+  bankAccountName: { col: 'bank_account_name', label: 'Account holder name', max: 80 },
+  bankName: { col: 'bank_name', label: 'Bank name', max: 80 },
+  bankAccountNumber: { col: 'bank_account_number', label: 'Account number', type: 'account' },
+  bankIfsc: { col: 'bank_ifsc', label: 'IFSC', type: 'ifsc' },
+  bankBranch: { col: 'bank_branch', label: 'Branch', max: 80 },
+};
+
+const validDate = (v) => DATE_RE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`))
+  && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+
+// Reads the profile fields present in a form. Creating checks the required ones too.
+// Returns { values: { column: value } } or { error }.
+function profileFromBody(body, { creating = false, userId = 0 } = {}) {
+  const values = {};
+  for (const [key, f] of Object.entries(PROFILE_FIELDS)) {
+    if (body[key] === undefined && !creating) continue;
+    const raw = String(body[key] == null ? '' : body[key]).trim();
+    if (!raw) {
+      if (creating && f.required) return { error: `Enter the ${f.label.toLowerCase()}.` };
+      values[f.col] = null;
+      continue;
+    }
+    let value = raw.slice(0, f.max || 200);
+    if (f.options) {
+      if (!f.options.includes(raw)) return { error: `Pick a ${f.label.toLowerCase()} from the list.` };
+    } else if (f.type === 'date' || f.type === 'birth') {
+      if (!validDate(raw)) return { error: `${f.label} is not a valid date.` };
+      if (f.type === 'birth' && raw >= todayLocal()) return { error: 'Date of birth must be in the past.' };
+    } else if (f.type === 'phone') {
+      value = normalizePhone(raw);
+      if (!value) return { error: `${f.label} is not a valid phone number (7-15 digits).` };
+    } else if (f.type === 'email') {
+      value = normalizeEmail(raw);
+      if (!EMAIL_RE.test(value)) return { error: `${f.label} is not a valid email address.` };
+    } else if (f.type === 'account') {
+      value = raw.replace(/[\s-]/g, '');
+      if (!/^\d{9,18}$/.test(value)) return { error: 'Account number should be 9-18 digits.' };
+    } else if (f.type === 'ifsc') {
+      value = raw.toUpperCase();
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(value)) return { error: 'IFSC should look like HDFC0001234 (11 characters).' };
+    } else if (f.type === 'user') {
+      value = Number(raw);
+      if (value === userId) return { error: 'An employee cannot report to themselves.' };
+      if (!db.prepare('SELECT id FROM users WHERE id = ? AND active = 1').get(value)) {
+        return { error: 'Pick an active employee as the reporting manager.' };
+      }
+    }
+    values[f.col] = value;
+  }
+  if (values.employee_code) {
+    const clash = db.prepare('SELECT user_id FROM employee_profiles WHERE employee_code = ? AND user_id != ?')
+      .get(values.employee_code, userId);
+    if (clash) return { error: 'Another employee already has that employee ID.' };
+  }
+  return { values };
+}
+
+function saveProfile(userId, values) {
+  const cols = Object.keys(values);
+  db.prepare(
+    `INSERT INTO employee_profiles (user_id, ${[...cols, 'updated_at'].join(', ')})
+     VALUES (?, ${[...cols, 'updated_at'].map(() => '?').join(', ')})
+     ON CONFLICT(user_id) DO UPDATE SET ${[...cols, 'updated_at'].map((c) => `${c} = excluded.${c}`).join(', ')}`
+  ).run(userId, ...cols.map((c) => values[c]), nowLocal());
+}
+
+// The suggested ID for a new employee: DV0001, DV0002, ...
+function nextEmployeeCode() {
+  for (let n = userCount() + 1; ; n += 1) {
+    const code = `DV${String(n).padStart(4, '0')}`;
+    if (!db.prepare('SELECT 1 FROM employee_profiles WHERE employee_code = ?').get(code)) return code;
+  }
+}
+
+function profileOf(userId, { fullBank }) {
+  const row = db.prepare(`
+    SELECT u.id, u.name, u.email, u.phone, u.role, u.role_id, u.department_id, u.active,
+           u.last_login_at, u.created_at, r.name AS role_name, d.name AS department_name,
+           p.employee_code, p.gender, p.date_of_birth, p.blood_group, p.marital_status,
+           p.designation, p.date_of_joining, p.employment_type, p.work_location,
+           p.reporting_manager_id, m.name AS reporting_manager_name,
+           p.alternate_phone, p.personal_email, p.current_address, p.permanent_address,
+           p.emergency_name, p.emergency_relation, p.emergency_phone,
+           p.bank_account_name, p.bank_name, p.bank_account_number, p.bank_ifsc, p.bank_branch,
+           p.updated_at
+    FROM users u
+    LEFT JOIN roles r ON r.id = u.role_id
+    LEFT JOIN departments d ON d.id = u.department_id
+    LEFT JOIN employee_profiles p ON p.user_id = u.id
+    LEFT JOIN users m ON m.id = p.reporting_manager_id
+    WHERE u.id = ?
+  `).get(userId);
+  if (row && !fullBank && row.bank_account_number) {
+    row.bank_account_number = `•••• ${row.bank_account_number.slice(-4)}`;
+  }
+  return row;
+}
+
 // ---------- verification codes ----------
 function issueCode(email, purpose) {
   const last = db.prepare(
@@ -629,6 +784,11 @@ app.get('/api/me', (req, res) => {
   res.json(publicUser(req.user));
 });
 
+// Everyone can see their own profile; only the last digits of the bank account are shown.
+app.get('/api/me/profile', requireAuth, (req, res) => {
+  res.json(profileOf(req.user.id, { fullBank: false }));
+});
+
 app.post('/api/me/password', (req, res) => {
   if (!req.user) return res.status(401).json({ error: 'Not logged in' });
   const current = String(req.body.currentPassword || '');
@@ -652,7 +812,7 @@ app.get('/api/employees', requireAuth, requireAdmin, (req, res) => {
   res.json(db.prepare(`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.role_id, u.department_id, u.active,
            u.must_change_password, u.last_login_at, u.created_at,
-           r.name AS role_name, d.name AS department_name,
+           r.name AS role_name, d.name AS department_name, p.employee_code, p.designation,
            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id) AS lead_count,
            (SELECT COUNT(*) FROM sales s WHERE s.user_id = u.id) AS sale_count,
            (SELECT IFNULL(SUM(s.amount), 0) FROM sales s WHERE s.user_id = u.id) AS sale_total,
@@ -660,6 +820,7 @@ app.get('/api/employees', requireAuth, requireAdmin, (req, res) => {
     FROM users u
     LEFT JOIN roles r ON r.id = u.role_id
     LEFT JOIN departments d ON d.id = u.department_id
+    LEFT JOIN employee_profiles p ON p.user_id = u.id
     ORDER BY u.active DESC, u.name
   `).all());
 });
@@ -690,14 +851,26 @@ app.post('/api/employees', requireAuth, requireAdmin, (req, res) => {
   if (db.prepare('SELECT id FROM users WHERE phone = ?').get(phone)) {
     return res.status(409).json({ error: 'That phone number already has an account.' });
   }
+  const profile = profileFromBody(req.body, { creating: true });
+  if (profile.error) return res.status(400).json({ error: profile.error });
   const pwError = passwordProblems(password, { name, email });
   if (pwError) return res.status(400).json({ error: pwError });
 
-  const result = db.prepare(
-    `INSERT INTO users (name, phone, email, password_hash, role, role_id, department_id,
-                        must_change_password, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-  ).run(name, phone, email, hashPassword(password), role.access, role.id, dept.id, req.user.id, nowLocal());
+  const employeeCode = profile.values.employee_code || nextEmployeeCode();
+  let result;
+  db.exec('BEGIN');
+  try {
+    result = db.prepare(
+      `INSERT INTO users (name, phone, email, password_hash, role, role_id, department_id,
+                          must_change_password, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    ).run(name, phone, email, hashPassword(password), role.access, role.id, dept.id, req.user.id, nowLocal());
+    saveProfile(Number(result.lastInsertRowid), { ...profile.values, employee_code: employeeCode });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   // Returned once so the admin can hand the credentials over.
   res.status(201).json({ id: Number(result.lastInsertRowid), name, email, phone, role: role.name, password });
@@ -745,11 +918,33 @@ app.patch('/api/employees/:id', requireAuth, requireAdmin, (req, res) => {
     }
     sets.push('active = ?'); params.push(active);
   }
-  if (!sets.length) return res.status(400).json({ error: 'Nothing to update.' });
+  const profile = profileFromBody(req.body, { userId: id });
+  if (profile.error) return res.status(400).json({ error: profile.error });
+  const profileCols = Object.keys(profile.values);
+  if (!sets.length && !profileCols.length) return res.status(400).json({ error: 'Nothing to update.' });
 
-  params.push(id);
-  db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  db.exec('BEGIN');
+  try {
+    if (sets.length) db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+    if (profileCols.length) saveProfile(id, profile.values);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   res.json({ ok: true });
+});
+
+// Admins see the whole profile, bank account number included.
+app.get('/api/employees/:id/profile', requireAuth, requireAdmin, (req, res) => {
+  const profile = profileOf(Number(req.params.id), { fullBank: true });
+  if (!profile) return res.status(404).json({ error: 'Employee not found.' });
+  res.json(profile);
+});
+
+// The choices and the suggested employee ID for the add-employee form.
+app.get('/api/profile-options', requireAuth, requireAdmin, (req, res) => {
+  res.json({ ...PROFILE_OPTIONS, nextEmployeeCode: nextEmployeeCode() });
 });
 
 app.post('/api/employees/:id/password', requireAuth, requireAdmin, (req, res) => {

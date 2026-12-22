@@ -10,6 +10,8 @@ const money = (n) => '₹' + new Intl.NumberFormat('en-IN', { maximumFractionDig
 const parseLocal = (s) => (s ? new Date(String(s).replace(' ', 'T')) : null);
 const fmtDateTime = (s) => (s ? parseLocal(s).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '');
 const fmtDate = (s) => (s ? parseLocal(s).toLocaleDateString([], { dateStyle: 'medium' }) : '');
+// 'YYYY-MM-DD' read as a local day, not UTC midnight
+const fmtDay = (s) => (s ? fmtDate(`${s} 00:00`) : '');
 const fmtTime = (s) => (s ? parseLocal(s).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
 const icon = (name) => `<svg class="i"><use href="#i-${name}"/></svg>`;
 
@@ -150,6 +152,7 @@ function renderPage() {
   if (hash.startsWith('#/leads')) return renderLeads();
   if (hash.startsWith('#/employees')) return isAdmin() ? renderTeamPage(hash) : renderDashboard();
   if (hash.startsWith('#/password')) return renderPasswordView(false);
+  if (hash.startsWith('#/profile')) return renderProfile(null);
   return renderDashboard();
 }
 
@@ -528,6 +531,8 @@ const TEAM_TABS = [
 ];
 
 function renderTeamPage(hash) {
+  const profileId = hash.match(/^#\/employees\/(\d+)/);
+  if (profileId) return renderProfile(profileId[1]);
   if (hash.startsWith('#/employees/credentials')) return renderCredentials();
   if (hash.startsWith('#/employees/roles')) return renderRolesDepts();
   return renderEmployees();
@@ -600,7 +605,11 @@ async function renderEmployees() {
         </tr></thead>
         <tbody>${shown.map((e) => `
           <tr class="${e.active ? '' : 'inactive'}">
-            <td><b>${esc(e.name)}</b><div class="muted">${esc(e.email)}</div></td>
+            <td>
+              <a class="emp-link" href="#/employees/${e.id}"><b>${esc(e.name)}</b></a>
+              ${e.employee_code ? `<span class="emp-code">${esc(e.employee_code)}</span>` : ''}
+              <div class="muted">${esc(e.designation || e.email)}</div>
+            </td>
             <td>${esc(e.phone)}</td>
             <td>${e.department_name ? esc(e.department_name) : '<span class="muted">—</span>'}</td>
             <td>${esc(e.role_name || '—')}<div class="muted">${ACCESS_LABELS[e.role] || ''}</div></td>
@@ -616,58 +625,190 @@ async function renderEmployees() {
   endPage('employees');
 }
 
-function openEditEmployeeModal(id) {
-  const e = team.employees.find((x) => String(x.id) === String(id));
-  if (!e) return;
-  const self = e.id === state.me.id;
-  openModal(`Edit ${e.name}`, `
-    <form id="editEmployeeForm" data-id="${e.id}">
-      <div class="two-col">
-        <div><label>Full name *</label><input name="name" value="${esc(e.name)}" required></div>
-        <div><label>Phone *</label><input name="phone" value="${esc(e.phone)}" required></div>
-      </div>
-      <label>Email <span class="hint">— their login, can't be changed</span></label>
-      <input value="${esc(e.email)}" disabled>
-      <div class="two-col">
-        <div><label>Department</label><select name="departmentId">${departmentOptions(e.department_id)}</select></div>
-        <div>
-          <label>Role${self ? ' <span class="hint">— not your own</span>' : ''}</label>
-          <select name="roleId" ${self ? 'disabled' : ''}>${roleOptions(e.role_id)}</select>
-        </div>
-      </div>
-      <div class="msg error" id="editEmployeeMsg"></div>
-      <div class="modal-actions">
-        <button type="button" data-act="close-modal">Cancel</button>
-        <button class="btn-add" type="submit">Save changes</button>
-      </div>
-    </form>`);
+// ---------- employee form: shared by add and edit ----------
+let profileOptions = null;
+async function loadProfileOptions() {
+  profileOptions = await api('/api/profile-options');
 }
 
-function openEmployeeModal() {
-  const starter = team.roles.find((r) => r.access === 'sales') || {};
-  openModal('Add employee', `
-    <form id="employeeForm">
+const selectOptions = (list, selected, blank) =>
+  `<option value="">${blank}</option>` + list.map((v) =>
+    `<option ${v === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
+
+const managerOptions = (selected, exceptId) => '<option value="">No manager</option>' + state.team
+  .filter((u) => String(u.id) !== String(exceptId))
+  .map((u) => `<option value="${u.id}" ${String(u.id) === String(selected) ? 'selected' : ''}>${esc(u.name)}</option>`)
+  .join('');
+
+// e is a profile from the API (snake_case), or {} for a new employee.
+function employeeFormHtml(e, { creating }) {
+  const o = profileOptions;
+  const v = (k) => esc(e[k] || '');
+  const req = creating ? ' *' : '';
+  const self = !creating && e.id === state.me.id;
+  return `
+    <form id="${creating ? 'employeeForm' : 'editEmployeeForm'}" data-id="${e.id || ''}" class="emp-form">
+      <h3 class="form-section">Basic details</h3>
       <div class="two-col">
-        <div><label>Full name *</label><input name="name" required placeholder="Priya Raman"></div>
-        <div><label>Phone *</label><input name="phone" required placeholder="+91 9876543210"></div>
+        <div><label>Full name *</label><input name="name" value="${v('name')}" required placeholder="Priya Raman"></div>
+        <div><label>Employee ID</label><input name="employeeCode" value="${creating ? esc(o.nextEmployeeCode) : v('employee_code')}" maxlength="20"></div>
       </div>
-      <label>Email *</label>
-      <input name="email" type="email" required placeholder="priya@dualvel.com">
       <div class="two-col">
-        <div><label>Department</label><select name="departmentId">${departmentOptions('')}</select></div>
-        <div><label>Role</label><select name="roleId">${roleOptions(starter.id)}</select></div>
+        <div><label>Gender${req}</label><select name="gender" ${creating ? 'required' : ''}>${selectOptions(o.gender, e.gender, 'Select')}</select></div>
+        <div><label>Date of birth${req}</label><input type="date" name="dateOfBirth" value="${v('date_of_birth')}" max="${todayStr()}" ${creating ? 'required' : ''}></div>
       </div>
+      <div class="two-col">
+        <div><label>Blood group</label><select name="bloodGroup">${selectOptions(o.bloodGroup, e.blood_group, 'Select')}</select></div>
+        <div><label>Marital status</label><select name="maritalStatus">${selectOptions(o.maritalStatus, e.marital_status, 'Select')}</select></div>
+      </div>
+
+      <h3 class="form-section">Employment details</h3>
+      <div class="two-col">
+        <div><label>Designation${req}</label><input name="designation" value="${v('designation')}" placeholder="Business Development Executive" ${creating ? 'required' : ''}></div>
+        <div><label>Date of joining${req}</label><input type="date" name="dateOfJoining" value="${creating ? todayStr() : v('date_of_joining')}" ${creating ? 'required' : ''}></div>
+      </div>
+      <div class="two-col">
+        <div><label>Employment type${req}</label><select name="employmentType" ${creating ? 'required' : ''}>${selectOptions(o.employmentType, e.employment_type || (creating ? 'Full-time' : ''), 'Select')}</select></div>
+        <div><label>Work location</label><input name="workLocation" value="${v('work_location')}" placeholder="Chennai office"></div>
+      </div>
+      <div class="two-col">
+        <div><label>Department</label><select name="departmentId">${departmentOptions(e.department_id || '')}</select></div>
+        <div>
+          <label>Role${self ? ' <span class="hint">— not your own</span>' : ''}</label>
+          <select name="roleId" ${self ? 'disabled' : ''}>${roleOptions(creating ? (team.roles.find((r) => r.access === 'sales') || {}).id : e.role_id)}</select>
+        </div>
+      </div>
+      <label>Reporting manager</label>
+      <select name="reportingManagerId">${managerOptions(e.reporting_manager_id, e.id)}</select>
+
+      <h3 class="form-section">Communication details</h3>
+      <div class="two-col">
+        <div>
+          <label>Work email *${creating ? '' : ' <span class="hint">— their login</span>'}</label>
+          ${creating
+            ? '<input name="email" type="email" required placeholder="priya@dualvel.com">'
+            : `<input value="${v('email')}" disabled>`}
+        </div>
+        <div><label>Phone *</label><input name="phone" value="${v('phone')}" required placeholder="+91 9876543210"></div>
+      </div>
+      <div class="two-col">
+        <div><label>Personal email</label><input name="personalEmail" type="email" value="${v('personal_email')}"></div>
+        <div><label>Alternate phone</label><input name="alternatePhone" value="${v('alternate_phone')}"></div>
+      </div>
+      <label>Current address${req}</label>
+      <textarea name="currentAddress" rows="2" maxlength="300" ${creating ? 'required' : ''}>${v('current_address')}</textarea>
+      <div class="label-row">
+        <label>Permanent address</label>
+        <label class="check inline"><input type="checkbox" data-act="same-address"> Same as current</label>
+      </div>
+      <textarea name="permanentAddress" rows="2" maxlength="300">${v('permanent_address')}</textarea>
+      <div class="three-col">
+        <div><label>Emergency contact${req}</label><input name="emergencyName" value="${v('emergency_name')}" placeholder="Name" ${creating ? 'required' : ''}></div>
+        <div><label>Relation</label><input name="emergencyRelation" value="${v('emergency_relation')}" placeholder="Father"></div>
+        <div><label>Their phone${req}</label><input name="emergencyPhone" value="${v('emergency_phone')}" ${creating ? 'required' : ''}></div>
+      </div>
+
+      <h3 class="form-section">Bank details</h3>
+      <div class="two-col">
+        <div><label>Account holder name</label><input name="bankAccountName" value="${v('bank_account_name')}"></div>
+        <div><label>Bank name</label><input name="bankName" value="${v('bank_name')}" placeholder="HDFC Bank"></div>
+      </div>
+      <div class="two-col">
+        <div><label>Account number</label><input name="bankAccountNumber" value="${v('bank_account_number')}" inputmode="numeric" autocomplete="off"></div>
+        <div><label>IFSC</label><input name="bankIfsc" value="${v('bank_ifsc')}" placeholder="HDFC0001234" maxlength="11" style="text-transform:uppercase"></div>
+      </div>
+      <label>Branch</label>
+      <input name="bankBranch" value="${v('bank_branch')}">
+
+      ${creating ? `
+      <h3 class="form-section">Login</h3>
       <label>Password <span class="hint">— blank generates one</span></label>
-      <input name="password" placeholder="Leave blank to generate">
-      <p class="muted" style="margin:14px 0 0">
-        They sign in with this email or phone, and must set their own password on first login.
-      </p>
-      <div class="msg error" id="employeeMsg"></div>
+      <input name="password" placeholder="Leave blank to generate" autocomplete="new-password">
+      <p class="muted" style="margin:10px 0 0">
+        They sign in with the work email or phone, and must set their own password on first login.
+      </p>` : ''}
+      <div class="msg error" id="${creating ? 'employeeMsg' : 'editEmployeeMsg'}"></div>
       <div class="modal-actions">
         <button type="button" data-act="close-modal">Cancel</button>
-        <button class="btn-add" type="submit">Create login</button>
+        <button class="btn-add" type="submit">${creating ? 'Create employee' : 'Save changes'}</button>
       </div>
-    </form>`);
+    </form>`;
+}
+
+async function openEditEmployeeModal(id) {
+  const [e] = await Promise.all([api(`/api/employees/${id}/profile`), loadProfileOptions(), loadTeamLists()]);
+  openModal(`Edit ${e.name}`, employeeFormHtml(e, { creating: false }), { wide: true });
+}
+
+async function openEmployeeModal() {
+  await loadProfileOptions();
+  openModal('Add employee', employeeFormHtml({}, { creating: true }), { wide: true });
+}
+
+// ---------- profile page: your own (#/profile) or, for admins, anyone's (#/employees/:id) ----------
+async function renderProfile(id) {
+  startPage('profile');
+  const p = await api(id ? `/api/employees/${id}/profile` : '/api/me/profile');
+  const item = (label, value, cls = '') =>
+    `<div class="${cls}"><dt>${label}</dt><dd class="${value ? '' : 'blank'}">${value || 'Not added'}</dd></div>`;
+  const tel = (n) => (n ? `<a href="tel:${esc(n)}">${esc(n)}</a>` : '');
+  const mail = (m) => (m ? `<a href="mailto:${esc(m)}">${esc(m)}</a>` : '');
+  const section = (ic, title, body) =>
+    `<section class="card"><div class="card-head"><h2>${icon(ic)} ${title}</h2></div><dl class="info-grid">${body}</dl></section>`;
+  const emergency = [p.emergency_name, p.emergency_relation && `(${p.emergency_relation})`].filter(Boolean).map(esc).join(' ');
+  const canEdit = isAdmin();
+
+  view().innerHTML = `
+    ${id ? `<a class="back-link" href="#/employees">${icon('back')} Employees</a>` : ''}
+    <div class="profile-head">
+      <span class="avatar xl">${esc(initials(p.name))}</span>
+      <div class="profile-title">
+        <h1>${esc(p.name)} ${p.employee_code ? `<span class="emp-code">${esc(p.employee_code)}</span>` : ''}</h1>
+        <p class="muted">${[p.designation, p.department_name].filter(Boolean).map(esc).join(' · ') || esc(p.role_name || '')}</p>
+        <div class="profile-chips">
+          ${p.active ? '<span class="chip ok">Active</span>' : '<span class="chip off">Disabled</span>'}
+          ${p.role_name ? `<span class="chip">${esc(p.role_name)}</span>` : ''}
+          ${p.employment_type ? `<span class="chip">${esc(p.employment_type)}</span>` : ''}
+        </div>
+      </div>
+      ${canEdit ? `<button class="btn-add" data-act="edit-employee" data-id="${p.id}">${icon('edit')} Edit profile</button>` : ''}
+    </div>
+
+    <div class="profile-grid">
+      ${section('user', 'Basic details', `
+        ${item('Full name', esc(p.name))}
+        ${item('Employee ID', esc(p.employee_code))}
+        ${item('Gender', esc(p.gender))}
+        ${item('Date of birth', fmtDay(p.date_of_birth))}
+        ${item('Blood group', esc(p.blood_group))}
+        ${item('Marital status', esc(p.marital_status))}`)}
+      ${section('badge', 'Employment details', `
+        ${item('Designation', esc(p.designation))}
+        ${item('Department', esc(p.department_name))}
+        ${item('Role', esc(p.role_name))}
+        ${item('Employment type', esc(p.employment_type))}
+        ${item('Date of joining', fmtDay(p.date_of_joining))}
+        ${item('Work location', esc(p.work_location))}
+        ${item('Reporting manager', esc(p.reporting_manager_name))}
+        ${item('Last sign-in', fmtDateTime(p.last_login_at))}`)}
+      ${section('phone', 'Communication details', `
+        ${item('Work email', mail(p.email))}
+        ${item('Phone', tel(p.phone))}
+        ${item('Personal email', mail(p.personal_email))}
+        ${item('Alternate phone', tel(p.alternate_phone))}
+        ${item('Current address', esc(p.current_address), 'wide pre')}
+        ${item('Permanent address', esc(p.permanent_address), 'wide pre')}
+        ${item('Emergency contact', emergency)}
+        ${item('Emergency phone', tel(p.emergency_phone))}`)}
+      ${section('bank', 'Bank details', `
+        ${item('Account holder', esc(p.bank_account_name))}
+        ${item('Bank', esc(p.bank_name))}
+        ${item('Account number', esc(p.bank_account_number))}
+        ${item('IFSC', esc(p.bank_ifsc))}
+        ${item('Branch', esc(p.bank_branch), 'wide')}`)}
+    </div>
+    ${canEdit || id ? '' : '<p class="muted card-note">To change any of these details, ask an admin.</p>'}`;
+  endPage('profile');
 }
 
 function showCredentials(title, { name, email, password }) {
@@ -876,9 +1017,9 @@ function renderPasswordView(forced) {
 }
 
 // ================= modal plumbing =================
-function openModal(title, bodyHtml) {
+function openModal(title, bodyHtml, { wide = false } = {}) {
   $('#modal').innerHTML = `
-    <div class="modal-card">
+    <div class="modal-card ${wide ? 'wide' : ''}">
       <div class="modal-head">
         <h2>${esc(title)}</h2>
         <button class="btn-icon" data-act="close-modal">${icon('close')}</button>
@@ -1016,6 +1157,13 @@ document.addEventListener('change', async (e) => {
 
   if (act === 'emp-dept-filter') { team.dept = el.value; return renderEmployees(); }
 
+  if (act === 'same-address') {
+    const form = el.closest('form');
+    form.permanentAddress.value = el.checked ? form.currentAddress.value : '';
+    form.permanentAddress.readOnly = el.checked;
+    return;
+  }
+
   if (act === 'fu-done') {
     await api(`/api/followups/${el.dataset.id}`, { method: 'PATCH', body: { done: el.checked } });
     return refreshLead();
@@ -1082,7 +1230,7 @@ document.addEventListener('submit', async (e) => {
     } catch (err) { return fail('#editEmployeeMsg', err); }
     closeModal();
     await Promise.all([refreshTeam(), refreshMe()]);
-    return renderEmployees();
+    return renderPage();
   }
 
   if (form.id === 'roleForm' || form.id === 'deptForm') {
@@ -1124,6 +1272,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 $('#passwordBtn').onclick = () => { location.hash = '#/password'; };
+$('#profileBtn').onclick = () => { location.hash = '#/profile'; };
 $('#logoutBtn').onclick = async () => {
   await fetch('/api/logout', { method: 'POST' });
   location.href = '/admin';

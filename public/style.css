@@ -774,3 +774,69 @@ td.actions .btn-ico, td.actions .btn-ico ~ button { vertical-align: middle; }
   .sub-tab { flex: 1; justify-content: center; text-align: center; white-space: normal; padding: 8px 6px; border-radius: 11px; }
   .sub-tab .i { display: none; }
 }
+
+/* ================= profile ================= */
+/* the name and avatar in the header open your profile */
+.profile-btn {
+  display: flex; align-items: center; gap: 10px; padding: 3px 3px 3px 12px; border-color: transparent;
+  background: transparent; color: var(--text);
+}
+.profile-btn:hover { background: var(--gold-tint); border-color: var(--gold-line); color: var(--text); }
+.profile-btn .who { display: block; }
+.profile-btn .who .n, .profile-btn .who .e { display: block; }
+.header-right .profile-btn .avatar { margin-right: 0; }
+
+.back-link {
+  display: inline-flex; align-items: center; gap: 6px; width: fit-content;
+  color: var(--text-soft); text-decoration: none; font-size: 13.5px; font-weight: 500;
+}
+.back-link .i { width: 16px; height: 16px; }
+.back-link:hover { color: var(--gold-ink); }
+
+.profile-head { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+.avatar.xl { width: 72px; height: 72px; font-size: 24px; border: 1px solid var(--gold-line); }
+.profile-title { flex: 1; min-width: 220px; }
+.profile-title h1 {
+  margin: 0; font-size: 25px; font-weight: 600; letter-spacing: -0.5px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.profile-title p { margin: 4px 0 0; }
+.profile-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.profile-head .btn-add { width: auto; display: inline-flex; align-items: center; gap: 7px; }
+
+.profile-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.profile-grid .card-head h2 .i { width: 17px; height: 17px; color: var(--gold-ink); }
+.info-grid .pre dd { white-space: pre-wrap; font-weight: 500; }
+
+.emp-code {
+  display: inline-block; padding: 1px 8px; border-radius: 6px; vertical-align: 1px;
+  background: var(--soft); color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0.3px;
+}
+.emp-link { color: var(--text); text-decoration: none; }
+.emp-link:hover b { color: var(--gold-ink); text-decoration: underline; }
+
+/* the add/edit employee form is long: wider, sectioned, and scrolls inside the backdrop */
+.modal-card.wide { width: min(760px, 100%); align-self: start; }
+.form-section {
+  margin: 22px 0 0; padding-top: 16px; border-top: 1px solid var(--line-soft);
+  font-size: 13px; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase; color: var(--gold-ink);
+}
+.emp-form .form-section:first-child { margin-top: 6px; padding-top: 0; border-top: 0; }
+.emp-form textarea { resize: vertical; }
+.check.inline { align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-soft); }
+.check.inline input { margin-top: 0; width: 15px; height: 15px; }
+.three-col { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) minmax(0, 1fr); gap: 0 14px; }
+.modal-card .three-col input { min-width: 0; }
+
+@media (max-width: 1080px) {
+  .profile-btn { padding: 3px; }
+  .profile-btn .who { display: none; }
+}
+@media (max-width: 900px) {
+  .profile-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .header-right .profile-btn .avatar { display: grid; }
+  .three-col { grid-template-columns: minmax(0, 1fr); }
+  .avatar.xl { width: 56px; height: 56px; font-size: 19px; }
+}
