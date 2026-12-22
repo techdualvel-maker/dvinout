@@ -2,6 +2,8 @@ const express = require('express');
 const session = require('express-session');
 const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 const nodemailer = require('nodemailer');
@@ -50,7 +52,12 @@ const stageLabel = (key) => (STAGES.find((s) => s.key === key) || {}).label || k
 // users.role keeps the access level of the user's role so permission checks stay one lookup.
 const ACCESS_LEVELS = ['admin', 'sales'];
 
-const db = new DatabaseSync(path.join(__dirname, 'data.db'));
+// Where data.db lives. Hosts that replace the app folder on every deploy (Hostinger) must point
+// this outside it, e.g. DATA_DIR=~/dualvel-data, or each deploy starts with an empty database.
+const DATA_DIR = (process.env.DATA_DIR || __dirname).replace(/^~(?=$|[\\/])/, os.homedir());
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const DB_FILE = path.join(DATA_DIR, 'data.db');
+const db = new DatabaseSync(DB_FILE);
 db.exec(`
   PRAGMA foreign_keys = ON;
 
@@ -364,16 +371,85 @@ function captchaSvg(text) {
   return svg + '</svg>';
 }
 
+// ---------- sessions ----------
+// Kept in data.db, not memory, so a restart or redeploy does not sign everyone out.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    sid TEXT PRIMARY KEY,
+    sess TEXT NOT NULL,
+    expires INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`);
+
+const SESSION_MAX_AGE = 1000 * 60 * 60 * 8;
+
+class SqliteSessionStore extends session.Store {
+  static expiry(sess) {
+    const at = sess.cookie && sess.cookie.expires ? new Date(sess.cookie.expires).getTime() : NaN;
+    return Number.isFinite(at) ? at : Date.now() + SESSION_MAX_AGE;
+  }
+
+  get(sid, cb) {
+    try {
+      const row = db.prepare('SELECT sess, expires FROM sessions WHERE sid = ?').get(sid);
+      cb(null, row && row.expires > Date.now() ? JSON.parse(row.sess) : null);
+    } catch (err) { cb(err); }
+  }
+
+  set(sid, sess, cb = () => {}) {
+    try {
+      db.prepare(
+        `INSERT INTO sessions (sid, sess, expires) VALUES (?, ?, ?)
+         ON CONFLICT(sid) DO UPDATE SET sess = excluded.sess, expires = excluded.expires`
+      ).run(sid, JSON.stringify(sess), SqliteSessionStore.expiry(sess));
+      cb(null);
+    } catch (err) { cb(err); }
+  }
+
+  touch(sid, sess, cb = () => {}) {
+    try {
+      db.prepare('UPDATE sessions SET expires = ? WHERE sid = ?').run(SqliteSessionStore.expiry(sess), sid);
+      cb(null);
+    } catch (err) { cb(err); }
+  }
+
+  destroy(sid, cb = () => {}) {
+    try {
+      db.prepare('DELETE FROM sessions WHERE sid = ?').run(sid);
+      cb(null);
+    } catch (err) { cb(err); }
+  }
+}
+
+setInterval(() => db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now()), 60 * 60 * 1000).unref();
+
+// The key that signs session cookies must stay the same across restarts, or every cookie stops
+// working. Without SESSION_SECRET, one is made once and kept in data.db.
+function sessionSecret() {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = 'session_secret'").get();
+  if (row) return row.value;
+  const secret = crypto.randomBytes(32).toString('hex');
+  db.prepare("INSERT INTO app_settings (key, value) VALUES ('session_secret', ?)").run(secret);
+  return secret;
+}
+
 // ---------- app ----------
 const app = express();
 app.use(express.json());
 app.use(cookieParser());
 app.use(session({
   name: 'dualvel_sid',
-  secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+  store: new SqliteSessionStore(),
+  secret: sessionSecret(),
   resave: false,
   saveUninitialized: true, // the captcha answer is kept in the session before login
-  cookie: { httpOnly: true, sameSite: 'lax', maxAge: 1000 * 60 * 60 * 8 },
+  cookie: { httpOnly: true, sameSite: 'lax', maxAge: SESSION_MAX_AGE },
 }));
 
 // Loads the signed-in user on every request.
@@ -1101,6 +1177,10 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 app.listen(PORT, () => {
   console.log(`DualVel CRM running at http://localhost:${PORT}`);
+  console.log(`Database: ${DB_FILE}`);
+  if (!process.env.DATA_DIR && process.env.NODE_ENV === 'production') {
+    console.warn('DATA_DIR is not set: data.db is inside the app folder and may be lost on the next deploy.');
+  }
   if (userCount() === 0) console.log('No users yet — the first account you register becomes the admin.');
   if (mailer) {
     mailer.verify()
