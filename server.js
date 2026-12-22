@@ -4,11 +4,30 @@ const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
+const nodemailer = require('nodemailer');
+
+// Settings can also come from a .env file next to this one (never committed).
+try { process.loadEnvFile(path.join(__dirname, '.env')); } catch { /* no .env: use the environment */ }
 
 const PORT = process.env.PORT || 3000;
-// Local dev: there is no mail server, so codes are printed to the console and
-// returned to the browser. Set DEV_SHOW_CODES=false to stop returning them.
-const DEV_SHOW_CODES = process.env.DEV_SHOW_CODES !== 'false';
+
+// Verification codes are emailed over SMTP. Gmail: SMTP_HOST=smtp.gmail.com, SMTP_PORT=587,
+// SMTP_USERNAME=the Gmail address, SMTP_PASSWORD=a Google App Password.
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const mailer = process.env.SMTP_HOST
+  ? nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: SMTP_PORT,
+    secure: SMTP_PORT === 465,
+    auth: process.env.SMTP_USERNAME
+      ? { user: process.env.SMTP_USERNAME, pass: String(process.env.SMTP_PASSWORD || '').replace(/\s+/g, '') }
+      : undefined,
+  })
+  : null;
+const MAIL_FROM = process.env.MAIL_FROM || process.env.SMTP_USERNAME;
+// Without SMTP there is no way to deliver a code, so it is printed to the console and shown in
+// the browser instead (local dev). With SMTP set, codes only ever go by email.
+const DEV_SHOW_CODES = !mailer && process.env.DEV_SHOW_CODES !== 'false';
 
 const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_RESEND_MS = 60 * 1000;
@@ -273,9 +292,39 @@ function issueCode(email, purpose) {
     'INSERT INTO codes (email, purpose, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)'
   ).run(email, purpose, sha256(code), Date.now() + CODE_TTL_MS, Date.now());
 
-  console.log(`\n  [${purpose} code] ${email} -> ${code}  (valid 10 minutes)\n`);
+  if (!mailer) console.log(`\n  [${purpose} code] ${email} -> ${code}  (valid 10 minutes)\n`);
   return { code };
 }
+
+// Emails a code from issueCode. Returns an error message for the user, or null when sent.
+async function sendCode(email, code, purpose) {
+  if (!mailer) return null;
+  const action = purpose === 'register' ? 'confirm your email and finish setting up DualVel' : 'sign in to DualVel';
+  const warning = "If this wasn't you, don't share the code with anyone. Someone may know your password, so change it.";
+  try {
+    await mailer.sendMail({
+      from: { name: 'DualVel', address: MAIL_FROM },
+      to: email,
+      subject: `${code} is your DualVel code`,
+      text: `Your DualVel code is ${code}\n\nEnter it to ${action}. It expires in 10 minutes.\n\n${warning}`,
+      html: `<div style="font-family:Arial,sans-serif;max-width:420px;margin:auto;padding:24px;color:#1c1a14">
+<h2 style="margin:0 0 12px">Your DualVel code</h2>
+<p style="margin:0 0 16px">Enter this code to ${action}:</p>
+<p style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:0 0 16px;color:#8a6d1d">${code}</p>
+<p style="margin:0 0 16px;color:#6b665a">It expires in 10 minutes.</p>
+<p style="margin:0;color:#6b665a;font-size:13px">${warning}</p></div>`,
+    });
+    return null;
+  } catch (err) {
+    console.error(`Sending the ${purpose} code to ${email} failed: ${err.message}`);
+    // The code never arrived, so drop it; the person can ask again straight away.
+    db.prepare('DELETE FROM codes WHERE email = ? AND purpose = ? AND consumed = 0').run(email, purpose);
+    return "We couldn't send the email with your code. Try again in a minute.";
+  }
+}
+
+// Express 4 does not catch errors from async handlers; this passes them on.
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 function checkCode(email, purpose, input) {
   const row = db.prepare(
@@ -364,12 +413,6 @@ function trustThisDevice(req, res, userId) {
   db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(nowLocal(), userId);
 }
 
-function isKnownDevice(req, userId) {
-  const token = req.cookies[DEVICE_COOKIE];
-  if (!token) return false;
-  return !!db.prepare('SELECT id FROM devices WHERE user_id = ? AND token_hash = ?')
-    .get(userId, sha256(token));
-}
 
 const publicUser = (u) => ({
   id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role,
@@ -390,7 +433,7 @@ app.get('/api/captcha', (req, res) => {
 });
 
 // ================= first-run setup (creates the admin) =================
-app.post('/api/register/code', (req, res) => {
+app.post('/api/register/code', wrap(async (req, res) => {
   if (userCount() > 0) {
     return res.status(403).json({ error: 'Signup is closed. Ask your admin for an account.' });
   }
@@ -398,8 +441,10 @@ app.post('/api/register/code', (req, res) => {
   if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
   const { code, error } = issueCode(email, 'register');
   if (error) return res.status(429).json({ error });
+  const mailError = await sendCode(email, code, 'register');
+  if (mailError) return res.status(502).json({ error: mailError });
   res.json({ sent: true, email: maskEmail(email), ...(DEV_SHOW_CODES ? { devCode: code } : {}) });
-});
+}));
 
 app.post('/api/register', (req, res) => {
   if (userCount() > 0) {
@@ -447,7 +492,7 @@ app.post('/api/register', (req, res) => {
 });
 
 // ================= login =================
-app.post('/api/login', (req, res) => {
+app.post('/api/login', wrap(async (req, res) => {
   const password = String(req.body.password || '');
   const user = findUserByIdentifier(req.body.identifier);
   if (!user || !verifyPassword(password, user.password_hash)) {
@@ -457,24 +502,17 @@ app.post('/api/login', (req, res) => {
     return res.status(403).json({ error: 'This account has been deactivated. Contact your admin.' });
   }
 
-  if (isKnownDevice(req, user.id)) {
-    trustThisDevice(req, res, user.id);
-    return req.session.regenerate(() => {
-      req.session.userId = user.id;
-      res.json({ loggedIn: true, name: user.name });
-    });
-  }
-
-  // First time on this device: email a code before letting the login through.
+  // Every sign-in: the password is right, now the code emailed to the account.
   const { code, error } = issueCode(user.email, 'device');
+  const mailError = code ? await sendCode(user.email, code, 'device') : null;
   req.session.pendingUserId = user.id;
   res.json({
     needsDeviceVerification: true,
     email: maskEmail(user.email),
-    ...(error ? { notice: error } : {}),
+    ...(error || mailError ? { notice: error || mailError } : {}),
     ...(DEV_SHOW_CODES && code ? { devCode: code } : {}),
   });
-});
+}));
 
 app.post('/api/login/verify', (req, res) => {
   const user = req.session.pendingUserId
@@ -491,14 +529,16 @@ app.post('/api/login/verify', (req, res) => {
   });
 });
 
-app.post('/api/login/resend', (req, res) => {
+app.post('/api/login/resend', wrap(async (req, res) => {
   const user = req.session.pendingUserId
     && db.prepare('SELECT * FROM users WHERE id = ?').get(req.session.pendingUserId);
   if (!user) return res.status(440).json({ error: 'Login expired. Start again.' });
   const { code, error } = issueCode(user.email, 'device');
   if (error) return res.status(429).json({ error });
+  const mailError = await sendCode(user.email, code, 'device');
+  if (mailError) return res.status(502).json({ error: mailError });
   res.json({ sent: true, ...(DEV_SHOW_CODES ? { devCode: code } : {}) });
-});
+}));
 
 app.post('/api/logout', (req, res) => {
   req.session.destroy(() => {
@@ -1062,5 +1102,11 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.listen(PORT, () => {
   console.log(`DualVel CRM running at http://localhost:${PORT}`);
   if (userCount() === 0) console.log('No users yet — the first account you register becomes the admin.');
-  if (DEV_SHOW_CODES) console.log('Dev mode: verification codes are printed here and shown in the browser.');
+  if (mailer) {
+    mailer.verify()
+      .then(() => console.log(`Verification codes are emailed from ${MAIL_FROM}.`))
+      .catch((err) => console.error(`SMTP is set but not working: ${err.message}`));
+  } else if (DEV_SHOW_CODES) {
+    console.log('No SMTP settings: verification codes are printed here and shown in the browser.');
+  }
 });
