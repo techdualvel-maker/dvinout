@@ -38,19 +38,25 @@ const DEVICE_COOKIE = 'dualvel_device';
 const DEVICE_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 
 const STAGES = [
-  { key: 'new_lead', label: 'New Lead' },
-  { key: 'rnr', label: 'RNR' },
+  { key: 'new_lead', label: 'New Leads' },
   { key: 'follow_up', label: 'Follow Up' },
+  { key: 'rnr', label: 'RNR' },
   { key: 'prospect', label: 'Prospect' },
-  { key: 'hot_prospect', label: 'Hot Prospect' },
+  { key: 'appointment', label: 'Appointment' },
+  { key: 'quotation', label: 'Quotation' },
   { key: 'converted', label: 'Converted' },
   { key: 'junk', label: 'Junk' },
 ];
 const STAGE_KEYS = STAGES.map((s) => s.key);
 const stageLabel = (key) => (STAGES.find((s) => s.key === key) || {}).label || key;
-// What a role is allowed to see: 'admin' sees everything, 'sales' only the leads it owns.
-// users.role keeps the access level of the user's role so permission checks stay one lookup.
-const ACCESS_LEVELS = ['admin', 'sales'];
+// Where a lead at the Quotation stage stands.
+const QUOTATION_STATUSES = { yet_to_be: 'Yet to be given', given: 'Given' };
+// What a role is allowed to do. 'super_admin' has everything; 'admin' works with all leads and
+// employee accounts but not finance, roles or other admins; 'employee' has only their own tasks,
+// leads and profile. users.role keeps the access level of the user's role so permission checks
+// stay one lookup. There is always at least one role for each level.
+const ACCESS_LEVELS = ['super_admin', 'admin', 'employee'];
+const ACCESS_NAMES = { super_admin: 'Super Admin', admin: 'Admin', employee: 'Employee' };
 
 // Where data.db lives. Hosts that replace the app folder on every deploy (Hostinger) must point
 // this outside it, e.g. DATA_DIR=~/dualvel-data, or each deploy starts with an empty database.
@@ -67,11 +73,11 @@ db.exec(`
     phone TEXT UNIQUE NOT NULL,
     email TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'sales',
+    role TEXT NOT NULL DEFAULT 'employee',
     role_id INTEGER REFERENCES roles(id),
     department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
     active INTEGER NOT NULL DEFAULT 1,
-    must_change_password INTEGER NOT NULL DEFAULT 0,
+    must_change_password INTEGER NOT NULL DEFAULT 0, -- unused: only admins set passwords
     last_login_at TEXT,
     created_by INTEGER REFERENCES users(id),
     created_at TEXT NOT NULL
@@ -142,9 +148,9 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id),
-    title TEXT NOT NULL,
+    title TEXT NOT NULL,            -- the remarks
     start_at TEXT NOT NULL,         -- local time 'YYYY-MM-DDTHH:MM'
-    end_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,           -- unused: same as start_at
     done INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
@@ -159,6 +165,37 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_sales_closed ON sales(closed_on);
+
+  CREATE TABLE IF NOT EXISTS expenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT,
+    amount REAL NOT NULL,
+    spent_on TEXT NOT NULL,         -- local date 'YYYY-MM-DD'
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_expenses_spent ON expenses(spent_on);
+
+  CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    details TEXT,
+    assignee_id INTEGER NOT NULL REFERENCES users(id),
+    created_by INTEGER REFERENCES users(id),
+    due_on TEXT NOT NULL,           -- local date 'YYYY-MM-DD'
+    done_at TEXT,                   -- NULL: still to do
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id, done_at);
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL REFERENCES users(id),
+    recipient_id INTEGER REFERENCES users(id), -- NULL: everyone
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `);
 
 // ---------- small helpers ----------
@@ -263,21 +300,68 @@ if (!userColumns.includes('last_login_at')) {
   db.exec('UPDATE users SET last_login_at = (SELECT MAX(d.last_seen_at) FROM devices d WHERE d.user_id = users.id)');
 }
 
-if (!db.prepare('SELECT COUNT(*) AS c FROM roles').get().c) {
-  const addRole = db.prepare('INSERT INTO roles (name, access, created_at) VALUES (?, ?, ?)');
-  addRole.run('Admin', 'admin', nowLocal());
-  addRole.run('Sales', 'sales', nowLocal());
+const hasColumn = (table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+if (!hasColumn('leads', 'quotation_status')) {
+  db.exec("ALTER TABLE leads ADD COLUMN quotation_status TEXT NOT NULL DEFAULT 'yet_to_be'");
 }
-db.exec(`
-  UPDATE users SET role_id = (SELECT r.id FROM roles r WHERE r.access = users.role ORDER BY r.id LIMIT 1)
-  WHERE role_id IS NULL
-`);
+// A converted lead is a project; it is active until this date is set.
+if (!hasColumn('sales', 'completed_on')) db.exec('ALTER TABLE sales ADD COLUMN completed_on TEXT');
+
+// Version 1: two access levels (admin, sales) became three, Hot Prospect was folded into
+// Prospect, and nobody has to change a password on first sign-in any more.
+if (db.prepare('PRAGMA user_version').get().user_version < 1) {
+  if (userCount()) {
+    const backup = path.join(DATA_DIR, 'data-before-v1.db');
+    if (!fs.existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup);
+  }
+  db.exec('BEGIN');
+  try {
+    // A role already called Super Admin, with people in it, is the only one that becomes one.
+    // Otherwise everyone with full access keeps it, so nobody is locked out of anything.
+    const superRole = db.prepare(`
+      SELECT id FROM roles r WHERE name = 'Super Admin' AND access = 'admin'
+        AND EXISTS (SELECT 1 FROM users u WHERE u.role_id = r.id AND u.active = 1)`).get();
+    if (superRole) {
+      db.prepare("UPDATE roles SET access = 'super_admin' WHERE id = ?").run(superRole.id);
+      db.prepare("UPDATE users SET role = 'super_admin' WHERE role_id = ?").run(superRole.id);
+    } else {
+      db.exec(`
+        UPDATE roles SET access = 'super_admin' WHERE access = 'admin';
+        UPDATE users SET role = 'super_admin' WHERE role = 'admin';
+        UPDATE roles SET name = 'Super Admin' WHERE name = 'Admin' AND access = 'super_admin'
+          AND NOT EXISTS (SELECT 1 FROM roles WHERE name = 'Super Admin');
+      `);
+    }
+    db.exec(`
+      UPDATE roles SET access = 'employee' WHERE access = 'sales';
+      UPDATE users SET role = 'employee' WHERE role = 'sales';
+      UPDATE users SET must_change_password = 0;
+      UPDATE leads SET stage = 'prospect' WHERE stage = 'hot_prospect';
+    `);
+    for (const access of ACCESS_LEVELS) {
+      const name = ACCESS_NAMES[access];
+      if (db.prepare('SELECT 1 FROM roles WHERE access = ? AND (name = ? OR ? != ?)').get(access, name, access, 'employee')) continue;
+      const taken = db.prepare('SELECT 1 FROM roles WHERE name = ?').get(name);
+      db.prepare('INSERT INTO roles (name, access, created_at) VALUES (?, ?, ?)')
+        .run(taken ? `${name} (standard)` : name, access, nowLocal());
+    }
+    db.exec(`
+      UPDATE users SET role_id = (SELECT r.id FROM roles r WHERE r.access = users.role ORDER BY r.id LIMIT 1)
+      WHERE role_id IS NULL;
+      PRAGMA user_version = 1;
+    `);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
 
 const getRole = (id) => db.prepare('SELECT * FROM roles WHERE id = ?').get(Number(id));
 const getDepartment = (id) => db.prepare('SELECT * FROM departments WHERE id = ?').get(Number(id));
-// the oldest role with this access level: the first admin's role, and the default for new employees
+// the standard role for this access level, or its oldest one if that was renamed
 const defaultRole = (access) =>
-  db.prepare('SELECT * FROM roles WHERE access = ? ORDER BY id LIMIT 1').get(access);
+  db.prepare('SELECT * FROM roles WHERE access = ? ORDER BY name = ? DESC, id LIMIT 1').get(access, ACCESS_NAMES[access]);
 const cleanName = (v) => str(v, 40).replace(/\s+/g, ' ');
 const nameTaken = (table, name, exceptId = 0) =>
   !!db.prepare(`SELECT id FROM ${table} WHERE name = ? AND id != ?`).get(name, exceptId);
@@ -462,7 +546,7 @@ function issueCode(email, purpose) {
 async function sendCode(email, code, purpose) {
   if (!mailer) return null;
   const action = purpose === 'register' ? 'confirm your email and finish setting up DualVel' : 'sign in to DualVel';
-  const warning = "If this wasn't you, don't share the code with anyone. Someone may know your password, so change it.";
+  const warning = "If this wasn't you, don't share the code with anyone. Someone may know your password, so ask your admin to change it.";
   try {
     await mailer.sendMail({
       from: { name: 'DualVel', address: MAIL_FROM },
@@ -617,16 +701,24 @@ app.use((req, res, next) => {
 
 function requireAuth(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Not logged in' });
-  // A handed-over account must set its own password before doing anything else.
-  if (req.user.must_change_password && !req.path.startsWith('/api/me')) {
-    return res.status(403).json({ error: 'Set a new password first.', passwordChangeRequired: true });
-  }
   next();
 }
 
+const isSuper = (user) => user.role === 'super_admin';
+const isAdmin = (user) => user.role === 'super_admin' || user.role === 'admin';
+// Admins manage employee accounts; only a Super Admin manages admins and other Super Admins.
+const canManage = (user, target) => isSuper(user) || (isAdmin(user) && target.role === 'employee');
+const CANNOT_MANAGE = 'Only a Super Admin can manage admin accounts.';
+
 function requireAdmin(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Not logged in' });
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admins only.' });
+  if (!isAdmin(req.user)) return res.status(403).json({ error: 'Admins only.' });
+  next();
+}
+
+function requireSuperAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Not logged in' });
+  if (!isSuper(req.user)) return res.status(403).json({ error: 'Super Admins only.' });
   next();
 }
 
@@ -648,7 +740,6 @@ function trustThisDevice(req, res, userId) {
 const publicUser = (u) => ({
   id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role,
   roleName: (getRole(u.role_id) || {}).name || null,
-  mustChangePassword: !!u.must_change_password,
 });
 
 // ================= meta =================
@@ -710,15 +801,15 @@ app.post('/api/register', (req, res) => {
 
   const result = db.prepare(
     `INSERT INTO users (name, phone, email, password_hash, role, role_id, created_at)
-     VALUES (?, ?, ?, ?, 'admin', ?, ?)`
-  ).run(name, phone, email, hashPassword(password), (defaultRole('admin') || {}).id || null, nowLocal());
+     VALUES (?, ?, ?, ?, 'super_admin', ?, ?)`
+  ).run(name, phone, email, hashPassword(password), (defaultRole('super_admin') || {}).id || null, nowLocal());
   const userId = Number(result.lastInsertRowid);
 
   delete req.session.captcha;
   trustThisDevice(req, res, userId);
   req.session.regenerate(() => {
     req.session.userId = userId;
-    res.json({ name, email, role: 'admin' });
+    res.json({ name, email, role: 'super_admin' });
   });
 });
 
@@ -789,29 +880,11 @@ app.get('/api/me/profile', requireAuth, (req, res) => {
   res.json(profileOf(req.user.id, { fullBank: false }));
 });
 
-app.post('/api/me/password', (req, res) => {
-  if (!req.user) return res.status(401).json({ error: 'Not logged in' });
-  const current = String(req.body.currentPassword || '');
-  const next = String(req.body.newPassword || '');
-  if (!verifyPassword(current, req.user.password_hash)) {
-    return res.status(400).json({ error: 'Current password is wrong.' });
-  }
-  const pwError = passwordProblems(next, { name: req.user.name, email: req.user.email });
-  if (pwError) return res.status(400).json({ error: pwError });
-  if (next === current) return res.status(400).json({ error: 'Choose a different password.' });
-  if (next !== String(req.body.confirmPassword || '')) {
-    return res.status(400).json({ error: 'Passwords do not match.' });
-  }
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?')
-    .run(hashPassword(next), req.user.id);
-  res.json({ ok: true });
-});
-
 // ================= employees (admin) =================
 app.get('/api/employees', requireAuth, requireAdmin, (req, res) => {
-  res.json(db.prepare(`
+  const rows = db.prepare(`
     SELECT u.id, u.name, u.email, u.phone, u.role, u.role_id, u.department_id, u.active,
-           u.must_change_password, u.last_login_at, u.created_at,
+           u.last_login_at, u.created_at,
            r.name AS role_name, d.name AS department_name, p.employee_code, p.designation,
            (SELECT COUNT(*) FROM leads l WHERE l.owner_id = u.id) AS lead_count,
            (SELECT COUNT(*) FROM sales s WHERE s.user_id = u.id) AS sale_count,
@@ -822,7 +895,10 @@ app.get('/api/employees', requireAuth, requireAdmin, (req, res) => {
     LEFT JOIN departments d ON d.id = u.department_id
     LEFT JOIN employee_profiles p ON p.user_id = u.id
     ORDER BY u.active DESC, u.name
-  `).all());
+  `).all();
+  // sales totals are finance, which is for Super Admins
+  if (!isSuper(req.user)) rows.forEach((row) => { delete row.sale_total; });
+  res.json(rows);
 });
 
 // A department picked in a form: blank means none.
@@ -836,11 +912,12 @@ app.post('/api/employees', requireAuth, requireAdmin, (req, res) => {
   const name = str(req.body.name, 80).replace(/\s+/g, ' ');
   const email = normalizeEmail(req.body.email);
   const phone = normalizePhone(req.body.phone);
-  const role = req.body.roleId ? getRole(req.body.roleId) : defaultRole('sales');
+  const role = req.body.roleId ? getRole(req.body.roleId) : defaultRole('employee');
   const dept = departmentFromBody(req.body.departmentId);
   const password = String(req.body.password || '') || generatePassword();
 
   if (!role) return res.status(400).json({ error: 'Pick a role.' });
+  if (!canManage(req.user, { role: role.access })) return res.status(403).json({ error: CANNOT_MANAGE });
   if (dept.error) return res.status(400).json({ error: dept.error });
   if (name.length < 2) return res.status(400).json({ error: 'Enter the employee name.' });
   if (!phone) return res.status(400).json({ error: 'Enter a valid phone number (7-15 digits).' });
@@ -862,8 +939,8 @@ app.post('/api/employees', requireAuth, requireAdmin, (req, res) => {
   try {
     result = db.prepare(
       `INSERT INTO users (name, phone, email, password_hash, role, role_id, department_id,
-                          must_change_password, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+                          created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(name, phone, email, hashPassword(password), role.access, role.id, dept.id, req.user.id, nowLocal());
     saveProfile(Number(result.lastInsertRowid), { ...profile.values, employee_code: employeeCode });
     db.exec('COMMIT');
@@ -880,6 +957,7 @@ app.patch('/api/employees/:id', requireAuth, requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!target) return res.status(404).json({ error: 'Employee not found.' });
+  if (!canManage(req.user, target)) return res.status(403).json({ error: CANNOT_MANAGE });
 
   const sets = [];
   const params = [];
@@ -898,8 +976,9 @@ app.patch('/api/employees/:id', requireAuth, requireAdmin, (req, res) => {
   if (req.body.roleId !== undefined) {
     const role = getRole(req.body.roleId);
     if (!role) return res.status(400).json({ error: 'Unknown role.' });
-    if (target.active && target.role === 'admin' && role.access !== 'admin' && adminCount() <= 1) {
-      return res.status(400).json({ error: 'This is the only admin. Give someone else a full-access role first.' });
+    if (!canManage(req.user, { role: role.access })) return res.status(403).json({ error: CANNOT_MANAGE });
+    if (target.active && isSuper(target) && role.access !== 'super_admin' && superAdminCount() <= 1) {
+      return res.status(400).json({ error: 'This is the only Super Admin. Make someone else a Super Admin first.' });
     }
     sets.push('role_id = ?', 'role = ?'); params.push(role.id, role.access);
   }
@@ -913,8 +992,8 @@ app.patch('/api/employees/:id', requireAuth, requireAdmin, (req, res) => {
     if (!active && target.id === req.user.id) {
       return res.status(400).json({ error: 'You cannot deactivate your own account.' });
     }
-    if (!active && target.role === 'admin' && adminCount() <= 1) {
-      return res.status(400).json({ error: 'This is the only admin. Promote someone else first.' });
+    if (!active && isSuper(target) && superAdminCount() <= 1) {
+      return res.status(400).json({ error: 'This is the only Super Admin. Make someone else a Super Admin first.' });
     }
     sets.push('active = ?'); params.push(active);
   }
@@ -935,9 +1014,10 @@ app.patch('/api/employees/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// Admins see the whole profile, bank account number included.
+// Whoever manages an account sees its whole profile, bank account number included.
 app.get('/api/employees/:id/profile', requireAuth, requireAdmin, (req, res) => {
-  const profile = profileOf(Number(req.params.id), { fullBank: true });
+  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(Number(req.params.id));
+  const profile = target && profileOf(target.id, { fullBank: canManage(req.user, target) });
   if (!profile) return res.status(404).json({ error: 'Employee not found.' });
   res.json(profile);
 });
@@ -947,42 +1027,47 @@ app.get('/api/profile-options', requireAuth, requireAdmin, (req, res) => {
   res.json({ ...PROFILE_OPTIONS, nextEmployeeCode: nextEmployeeCode() });
 });
 
+// Passwords are set only here, by an admin: a typed one, or a generated one when left blank.
 app.post('/api/employees/:id/password', requireAuth, requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!target) return res.status(404).json({ error: 'Employee not found.' });
+  if (!canManage(req.user, target)) return res.status(403).json({ error: CANNOT_MANAGE });
 
   const password = String(req.body.password || '') || generatePassword();
   const pwError = passwordProblems(password, { name: target.name, email: target.email });
   if (pwError) return res.status(400).json({ error: pwError });
 
-  // They must pick their own password the next time they sign in.
-  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?')
-    .run(hashPassword(password), id);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), id);
+  // Anyone still signed in with the old password is signed out.
+  db.prepare("DELETE FROM sessions WHERE json_extract(sess, '$.userId') = ? AND sid != ?").run(id, req.sessionID);
   res.json({ password });
 });
 
 // Forgetting trusted devices makes the next sign-in on any device ask for an emailed code.
 app.delete('/api/employees/:id/devices', requireAuth, requireAdmin, (req, res) => {
-  const target = db.prepare('SELECT id FROM users WHERE id = ?').get(Number(req.params.id));
+  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(Number(req.params.id));
   if (!target) return res.status(404).json({ error: 'Employee not found.' });
+  if (!canManage(req.user, target)) return res.status(403).json({ error: CANNOT_MANAGE });
   const { changes } = db.prepare('DELETE FROM devices WHERE user_id = ?').run(target.id);
   res.json({ removed: Number(changes) });
 });
 
-function adminCount() {
-  return db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND active = 1").get().c;
+function superAdminCount() {
+  return db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1").get().c;
 }
+const onlyRoleOfItsLevel = (role) =>
+  db.prepare('SELECT COUNT(*) AS c FROM roles WHERE access = ?').get(role.access).c <= 1;
 
-// ================= roles (admin) =================
+// ================= roles (admins read, Super Admins change) =================
 app.get('/api/roles', requireAuth, requireAdmin, (req, res) => {
   res.json(db.prepare(`
     SELECT r.*, (SELECT COUNT(*) FROM users u WHERE u.role_id = r.id) AS members
-    FROM roles r ORDER BY r.access = 'admin' DESC, r.name
+    FROM roles r ORDER BY r.access = 'super_admin' DESC, r.access = 'admin' DESC, r.name
   `).all());
 });
 
-app.post('/api/roles', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/roles', requireAuth, requireSuperAdmin, (req, res) => {
   const name = cleanName(req.body.name);
   if (!name) return res.status(400).json({ error: 'Give the role a name.' });
   if (!ACCESS_LEVELS.includes(req.body.access)) return res.status(400).json({ error: 'Pick what this role can see.' });
@@ -992,7 +1077,7 @@ app.post('/api/roles', requireAuth, requireAdmin, (req, res) => {
   res.status(201).json({ id: Number(result.lastInsertRowid) });
 });
 
-app.patch('/api/roles/:id', requireAuth, requireAdmin, (req, res) => {
+app.patch('/api/roles/:id', requireAuth, requireSuperAdmin, (req, res) => {
   const role = getRole(req.params.id);
   if (!role) return res.status(404).json({ error: 'Role not found.' });
 
@@ -1001,12 +1086,14 @@ app.patch('/api/roles/:id', requireAuth, requireAdmin, (req, res) => {
   if (!name) return res.status(400).json({ error: 'Give the role a name.' });
   if (!ACCESS_LEVELS.includes(access)) return res.status(400).json({ error: 'Pick what this role can see.' });
   if (nameTaken('roles', name, role.id)) return res.status(409).json({ error: 'A role with that name already exists.' });
-  if (role.access === 'admin' && access !== 'admin') {
-    const otherAdmins = db.prepare(
-      "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND active = 1 AND IFNULL(role_id, 0) != ?"
-    ).get(role.id).c;
-    if (!otherAdmins) {
-      return res.status(400).json({ error: 'Nobody would be left with full access. Give someone another full-access role first.' });
+  if (access !== role.access) {
+    if (onlyRoleOfItsLevel(role)) {
+      return res.status(400).json({ error: `This is the only ${ACCESS_NAMES[role.access]} role, so its access cannot change.` });
+    }
+    if (role.access === 'super_admin' && !db.prepare(
+      "SELECT COUNT(*) AS c FROM users WHERE role = 'super_admin' AND active = 1 AND IFNULL(role_id, 0) != ?"
+    ).get(role.id).c) {
+      return res.status(400).json({ error: 'Nobody would be left as Super Admin. Give someone another Super Admin role first.' });
     }
   }
 
@@ -1015,18 +1102,21 @@ app.patch('/api/roles/:id', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-app.delete('/api/roles/:id', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/roles/:id', requireAuth, requireSuperAdmin, (req, res) => {
   const role = getRole(req.params.id);
   if (!role) return res.status(404).json({ error: 'Role not found.' });
   const members = db.prepare('SELECT COUNT(*) AS c FROM users WHERE role_id = ?').get(role.id).c;
   if (members) {
     return res.status(400).json({ error: `Move its ${members} employee${members === 1 ? '' : 's'} to another role first.` });
   }
+  if (onlyRoleOfItsLevel(role)) {
+    return res.status(400).json({ error: `This is the only ${ACCESS_NAMES[role.access]} role, so it has to stay.` });
+  }
   db.prepare('DELETE FROM roles WHERE id = ?').run(role.id);
   res.json({ ok: true });
 });
 
-// ================= departments (admin) =================
+// ================= departments (admins read, Super Admins change) =================
 app.get('/api/departments', requireAuth, requireAdmin, (req, res) => {
   res.json(db.prepare(`
     SELECT d.*, (SELECT COUNT(*) FROM users u WHERE u.department_id = d.id) AS members
@@ -1034,7 +1124,7 @@ app.get('/api/departments', requireAuth, requireAdmin, (req, res) => {
   `).all());
 });
 
-app.post('/api/departments', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/departments', requireAuth, requireSuperAdmin, (req, res) => {
   const name = cleanName(req.body.name);
   if (!name) return res.status(400).json({ error: 'Give the department a name.' });
   if (nameTaken('departments', name)) return res.status(409).json({ error: 'That department already exists.' });
@@ -1042,7 +1132,7 @@ app.post('/api/departments', requireAuth, requireAdmin, (req, res) => {
   res.status(201).json({ id: Number(result.lastInsertRowid) });
 });
 
-app.patch('/api/departments/:id', requireAuth, requireAdmin, (req, res) => {
+app.patch('/api/departments/:id', requireAuth, requireSuperAdmin, (req, res) => {
   const dept = getDepartment(req.params.id);
   if (!dept) return res.status(404).json({ error: 'Department not found.' });
   const name = cleanName(req.body.name);
@@ -1053,7 +1143,7 @@ app.patch('/api/departments/:id', requireAuth, requireAdmin, (req, res) => {
 });
 
 // Its employees stay, just without a department.
-app.delete('/api/departments/:id', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/departments/:id', requireAuth, requireSuperAdmin, (req, res) => {
   const dept = getDepartment(req.params.id);
   if (!dept) return res.status(404).json({ error: 'Department not found.' });
   db.prepare('UPDATE users SET department_id = NULL WHERE department_id = ?').run(dept.id);
@@ -1063,7 +1153,7 @@ app.delete('/api/departments/:id', requireAuth, requireAdmin, (req, res) => {
 
 // ================= leads =================
 function canSeeLead(req, lead) {
-  return lead && (req.user.role === 'admin' || lead.owner_id === req.user.id);
+  return lead && (isAdmin(req.user) || lead.owner_id === req.user.id);
 }
 
 function logEvent(leadId, userId, type, detail) {
@@ -1074,12 +1164,16 @@ function logEvent(leadId, userId, type, detail) {
 app.get('/api/leads', requireAuth, (req, res) => {
   const where = [];
   const params = [];
-  if (req.user.role !== 'admin') { where.push('l.owner_id = ?'); params.push(req.user.id); }
+  if (!isAdmin(req.user)) { where.push('l.owner_id = ?'); params.push(req.user.id); }
   else if (req.query.owner) { where.push('l.owner_id = ?'); params.push(Number(req.query.owner)); }
 
   if (req.query.stage && req.query.stage !== 'all') {
     if (!STAGE_KEYS.includes(req.query.stage)) return res.status(400).json({ error: 'Unknown stage.' });
     where.push('l.stage = ?'); params.push(req.query.stage);
+  }
+  if (req.query.quotation) {
+    if (!Object.hasOwn(QUOTATION_STATUSES, req.query.quotation)) return res.status(400).json({ error: 'Unknown quotation status.' });
+    where.push("l.stage = 'quotation' AND l.quotation_status = ?"); params.push(req.query.quotation);
   }
   if (req.query.from) {
     if (!DATE_RE.test(req.query.from)) return res.status(400).json({ error: 'Invalid "from" date' });
@@ -1105,10 +1199,10 @@ app.get('/api/leads', requireAuth, (req, res) => {
   // Stage counts for the filter tabs, under the same scope minus the stage filter.
   const countWhere = [];
   const countParams = [];
-  if (req.user.role !== 'admin') { countWhere.push('owner_id = ?'); countParams.push(req.user.id); }
+  if (!isAdmin(req.user)) { countWhere.push('owner_id = ?'); countParams.push(req.user.id); }
   else if (req.query.owner) { countWhere.push('owner_id = ?'); countParams.push(Number(req.query.owner)); }
   const counts = db.prepare(`
-    SELECT stage, COUNT(*) AS c FROM leads
+    SELECT stage, COUNT(*) AS c, SUM(quotation_status = 'given') AS given FROM leads
     ${countWhere.length ? 'WHERE ' + countWhere.join(' AND ') : ''}
     GROUP BY stage
   `).all(...countParams);
@@ -1116,7 +1210,12 @@ app.get('/api/leads', requireAuth, (req, res) => {
   const byStage = Object.fromEntries(STAGE_KEYS.map((k) => [k, 0]));
   let all = 0;
   counts.forEach((row) => { byStage[row.stage] = row.c; all += row.c; });
-  res.json({ leads: rows, counts: { all, ...byStage } });
+  const given = (counts.find((row) => row.stage === 'quotation') || {}).given || 0;
+  res.json({
+    leads: rows,
+    counts: { all, ...byStage },
+    quotation: { yet_to_be: byStage.quotation - given, given },
+  });
 });
 
 app.post('/api/leads', requireAuth, (req, res) => {
@@ -1128,7 +1227,7 @@ app.post('/api/leads', requireAuth, (req, res) => {
   if (value < 0) return res.status(400).json({ error: 'Value cannot be negative.' });
 
   let ownerId = req.user.id;
-  if (req.user.role === 'admin' && req.body.ownerId) {
+  if (isAdmin(req.user) && req.body.ownerId) {
     const owner = db.prepare('SELECT id FROM users WHERE id = ? AND active = 1').get(Number(req.body.ownerId));
     if (!owner) return res.status(400).json({ error: 'Pick an active employee as the owner.' });
     ownerId = owner.id;
@@ -1205,7 +1304,7 @@ app.patch('/api/leads/:id', requireAuth, (req, res) => {
 
   let ownerId = lead.owner_id;
   if (req.body.ownerId !== undefined) {
-    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Only an admin can reassign a lead.' });
+    if (!isAdmin(req.user)) return res.status(403).json({ error: 'Only an admin can reassign a lead.' });
     const owner = db.prepare('SELECT id, name FROM users WHERE id = ? AND active = 1').get(Number(req.body.ownerId));
     if (!owner) return res.status(400).json({ error: 'Pick an active employee as the owner.' });
     if (owner.id !== lead.owner_id) {
@@ -1221,6 +1320,14 @@ app.patch('/api/leads/:id', requireAuth, (req, res) => {
     stage = req.body.stage;
     sets.push('stage = ?'); params.push(stage);
     logEvent(lead.id, req.user.id, 'stage', `${stageLabel(lead.stage)} → ${stageLabel(stage)}`);
+  }
+
+  if (req.body.quotationStatus !== undefined && req.body.quotationStatus !== lead.quotation_status) {
+    const status = req.body.quotationStatus;
+    if (!Object.hasOwn(QUOTATION_STATUSES, status)) return res.status(400).json({ error: 'Unknown quotation status.' });
+    if (stage !== 'quotation') return res.status(400).json({ error: 'Move the lead to Quotation first.' });
+    sets.push('quotation_status = ?'); params.push(status);
+    logEvent(lead.id, req.user.id, 'stage', `Quotation: ${QUOTATION_STATUSES[status]}`);
   }
 
   if (!sets.length) return res.json({ ok: true });
@@ -1245,6 +1352,16 @@ app.post('/api/leads/:id/notes', requireAuth, (req, res) => {
   res.status(201).json({ ok: true });
 });
 
+// A converted lead's project is active until it is marked completed.
+app.patch('/api/leads/:id/project', requireAuth, requireAdmin, (req, res) => {
+  const sale = db.prepare('SELECT * FROM sales WHERE lead_id = ?').get(Number(req.params.id));
+  if (!sale) return res.status(404).json({ error: 'Only a converted lead has a project.' });
+  const completed = !!req.body.completed;
+  db.prepare('UPDATE sales SET completed_on = ? WHERE id = ?').run(completed ? todayLocal() : null, sale.id);
+  logEvent(sale.lead_id, req.user.id, 'stage', completed ? 'Project completed' : 'Project reopened');
+  res.json({ ok: true });
+});
+
 app.delete('/api/leads/:id', requireAuth, requireAdmin, (req, res) => {
   const result = db.prepare('DELETE FROM leads WHERE id = ?').run(Number(req.params.id));
   if (!result.changes) return res.status(404).json({ error: 'Lead not found.' });
@@ -1255,8 +1372,9 @@ app.delete('/api/leads/:id', requireAuth, requireAdmin, (req, res) => {
 app.get('/api/followups', requireAuth, (req, res) => {
   const where = [];
   const params = [];
-  if (req.user.role !== 'admin' || req.query.mine === '1') {
-    where.push('f.user_id = ?'); params.push(req.user.id);
+  if (!isAdmin(req.user)) {
+    // their own, and any an admin added to one of their leads
+    where.push('(f.user_id = ? OR l.owner_id = ?)'); params.push(req.user.id, req.user.id);
   }
   if (req.query.from) {
     if (!DATE_RE.test(req.query.from)) return res.status(400).json({ error: 'Invalid "from" date' });
@@ -1280,18 +1398,17 @@ app.post('/api/followups', requireAuth, (req, res) => {
   const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(req.body.leadId));
   if (!canSeeLead(req, lead)) return res.status(404).json({ error: 'Lead not found.' });
 
-  const title = str(req.body.title, 120);
-  const { start_at: startAt, end_at: endAt } = req.body;
-  if (!title) return res.status(400).json({ error: 'Give the follow-up a title.' });
-  if (!DATETIME_RE.test(startAt || '') || !DATETIME_RE.test(endAt || '')) {
-    return res.status(400).json({ error: 'Start and end time are required.' });
+  const remarks = str(req.body.remarks, 500);
+  const startAt = `${req.body.date || ''}T${req.body.time || ''}`;
+  if (!remarks) return res.status(400).json({ error: 'Write the remarks first.' });
+  if (!DATETIME_RE.test(startAt) || Number.isNaN(Date.parse(startAt)) || !validDate(req.body.date)) {
+    return res.status(400).json({ error: 'Pick both the date and the time.' });
   }
-  if (endAt <= startAt) return res.status(400).json({ error: 'End time must be after start time.' });
 
   const result = db.prepare(
     'INSERT INTO followups (lead_id, user_id, title, start_at, end_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(lead.id, req.user.id, title, startAt, endAt, nowLocal());
-  logEvent(lead.id, req.user.id, 'followup', `Follow-up: ${title} (${startAt.replace('T', ' ')})`);
+  ).run(lead.id, req.user.id, remarks, startAt, startAt, nowLocal());
+  logEvent(lead.id, req.user.id, 'followup', `Follow-up: ${remarks} (${startAt.replace('T', ' ')})`);
   db.prepare('UPDATE leads SET updated_at = ? WHERE id = ?').run(nowLocal(), lead.id);
   res.status(201).json({ id: Number(result.lastInsertRowid) });
 });
@@ -1299,7 +1416,7 @@ app.post('/api/followups', requireAuth, (req, res) => {
 app.patch('/api/followups/:id', requireAuth, (req, res) => {
   const row = db.prepare('SELECT f.*, l.owner_id FROM followups f JOIN leads l ON l.id = f.lead_id WHERE f.id = ?')
     .get(Number(req.params.id));
-  if (!row || (req.user.role !== 'admin' && row.user_id !== req.user.id && row.owner_id !== req.user.id)) {
+  if (!row || (!isAdmin(req.user) && row.user_id !== req.user.id && row.owner_id !== req.user.id)) {
     return res.status(404).json({ error: 'Follow-up not found.' });
   }
   db.prepare('UPDATE followups SET done = ? WHERE id = ?').run(req.body.done ? 1 : 0, row.id);
@@ -1309,62 +1426,183 @@ app.patch('/api/followups/:id', requireAuth, (req, res) => {
 app.delete('/api/followups/:id', requireAuth, (req, res) => {
   const row = db.prepare('SELECT f.*, l.owner_id FROM followups f JOIN leads l ON l.id = f.lead_id WHERE f.id = ?')
     .get(Number(req.params.id));
-  if (!row || (req.user.role !== 'admin' && row.user_id !== req.user.id && row.owner_id !== req.user.id)) {
+  if (!row || (!isAdmin(req.user) && row.user_id !== req.user.id && row.owner_id !== req.user.id)) {
     return res.status(404).json({ error: 'Follow-up not found.' });
   }
   db.prepare('DELETE FROM followups WHERE id = ?').run(row.id);
   res.json({ ok: true });
 });
 
-// ================= dashboard =================
-app.get('/api/dashboard', requireAuth, (req, res) => {
-  const mine = req.user.role === 'admin' ? null : req.user.id;
-  const scope = mine ? 'WHERE owner_id = ?' : '';
-  const scopeParams = mine ? [mine] : [];
+// ================= finance (Super Admin) =================
+app.get('/api/finance', requireAuth, requireSuperAdmin, (req, res) => {
+  const month = String(req.query.month || '');
+  if (month && !/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ error: 'Invalid month.' });
+  const income = db.prepare(`
+    SELECT s.id, s.lead_id, s.amount, s.closed_on, s.completed_on, l.name AS lead_name, l.company, u.name AS user_name
+    FROM sales s JOIN leads l ON l.id = s.lead_id JOIN users u ON u.id = s.user_id
+    WHERE ? = '' OR substr(s.closed_on, 1, 7) = ? ORDER BY s.closed_on DESC, s.id DESC
+  `).all(month, month);
+  const expenses = db.prepare(`
+    SELECT e.*, u.name AS user_name FROM expenses e LEFT JOIN users u ON u.id = e.created_by
+    WHERE ? = '' OR substr(e.spent_on, 1, 7) = ? ORDER BY e.spent_on DESC, e.id DESC
+  `).all(month, month);
+  res.json({ income, expenses });
+});
 
-  const counts = db.prepare(`SELECT stage, COUNT(*) AS c FROM leads ${scope} GROUP BY stage`)
-    .all(...scopeParams);
+app.post('/api/expenses', requireAuth, requireSuperAdmin, (req, res) => {
+  const title = str(req.body.title, 120);
+  const amount = Number(req.body.amount);
+  const spentOn = String(req.body.spentOn || '');
+  if (!title) return res.status(400).json({ error: 'Say what the expense was for.' });
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Enter an amount above zero.' });
+  if (!validDate(spentOn)) return res.status(400).json({ error: 'Pick the date of the expense.' });
+  const result = db.prepare(
+    'INSERT INTO expenses (title, category, amount, spent_on, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(title, str(req.body.category, 60), amount, spentOn, req.user.id, nowLocal());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+});
+
+app.delete('/api/expenses/:id', requireAuth, requireSuperAdmin, (req, res) => {
+  const result = db.prepare('DELETE FROM expenses WHERE id = ?').run(Number(req.params.id));
+  if (!result.changes) return res.status(404).json({ error: 'Expense not found.' });
+  res.json({ ok: true });
+});
+
+// ================= tasks: admins assign them, employees tick them off =================
+app.get('/api/tasks', requireAuth, (req, res) => {
+  // employees see what is open, and what they finished today in case it was ticked by mistake
+  const mine = !isAdmin(req.user);
+  res.json(db.prepare(`
+    SELECT t.*, a.name AS assignee_name, c.name AS creator_name
+    FROM tasks t JOIN users a ON a.id = t.assignee_id LEFT JOIN users c ON c.id = t.created_by
+    ${mine ? 'WHERE t.assignee_id = ? AND (t.done_at IS NULL OR substr(t.done_at, 1, 10) = ?)' : ''}
+    ORDER BY t.done_at IS NOT NULL, t.done_at DESC, t.due_on, t.id LIMIT 300
+  `).all(...(mine ? [req.user.id, todayLocal()] : [])));
+});
+
+app.post('/api/tasks', requireAuth, requireAdmin, (req, res) => {
+  const title = str(req.body.title, 120);
+  const dueOn = String(req.body.dueOn || '');
+  if (!title) return res.status(400).json({ error: 'Write the task first.' });
+  const assignee = db.prepare("SELECT id FROM users WHERE id = ? AND active = 1 AND role = 'employee'")
+    .get(Number(req.body.assigneeId));
+  if (!assignee) return res.status(400).json({ error: 'Pick an active employee.' });
+  if (!validDate(dueOn)) return res.status(400).json({ error: 'Pick the due date.' });
+  const result = db.prepare(
+    'INSERT INTO tasks (title, details, assignee_id, created_by, due_on, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(title, str(req.body.details, 2000), assignee.id, req.user.id, dueOn, nowLocal());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+});
+
+app.patch('/api/tasks/:id', requireAuth, (req, res) => {
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(Number(req.params.id));
+  if (!task || (!isAdmin(req.user) && task.assignee_id !== req.user.id)) {
+    return res.status(404).json({ error: 'Task not found.' });
+  }
+  db.prepare('UPDATE tasks SET done_at = ? WHERE id = ?').run(req.body.done ? nowLocal() : null, task.id);
+  res.json({ ok: true });
+});
+
+app.delete('/api/tasks/:id', requireAuth, requireAdmin, (req, res) => {
+  const result = db.prepare('DELETE FROM tasks WHERE id = ?').run(Number(req.params.id));
+  if (!result.changes) return res.status(404).json({ error: 'Task not found.' });
+  res.json({ ok: true });
+});
+
+// ================= messages: admins write, everyone reads their own =================
+app.get('/api/messages', requireAuth, (req, res) => {
+  res.json(db.prepare(`
+    SELECT m.*, s.name AS sender_name, r.name AS recipient_name
+    FROM messages m JOIN users s ON s.id = m.sender_id LEFT JOIN users r ON r.id = m.recipient_id
+    WHERE m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?
+    ORDER BY m.id DESC LIMIT 100
+  `).all(req.user.id, req.user.id));
+});
+
+app.post('/api/messages', requireAuth, requireAdmin, (req, res) => {
+  const body = str(req.body.body, 2000);
+  if (!body) return res.status(400).json({ error: 'Write a message first.' });
+  let recipientId = null;
+  if (req.body.recipientId) {
+    const to = db.prepare('SELECT id FROM users WHERE id = ? AND active = 1').get(Number(req.body.recipientId));
+    if (!to) return res.status(400).json({ error: 'Pick an active employee.' });
+    recipientId = to.id;
+  }
+  const result = db.prepare('INSERT INTO messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)')
+    .run(req.user.id, recipientId, body, nowLocal());
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
+});
+
+// ================= dashboard (admins; the money only for Super Admins) =================
+function lastMonths(count) {
+  const [y, m] = todayLocal().split('-').map(Number);
+  return Array.from({ length: count }, (_, i) => {
+    const d = new Date(y, m - count + i, 1);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+  });
+}
+
+app.get('/api/dashboard', requireAuth, requireAdmin, (req, res) => {
   const byStage = Object.fromEntries(STAGE_KEYS.map((k) => [k, 0]));
   let totalLeads = 0;
-  counts.forEach((row) => { byStage[row.stage] = row.c; totalLeads += row.c; });
-
-  const month = todayLocal().slice(0, 7);
-  const saleScope = mine ? 'WHERE s.user_id = ?' : '';
-  const monthSales = db.prepare(`
-    SELECT COUNT(*) AS deals, IFNULL(SUM(s.amount), 0) AS amount FROM sales s
-    ${saleScope} ${saleScope ? 'AND' : 'WHERE'} substr(s.closed_on, 1, 7) = ?
-  `).get(...scopeParams, month);
-
-  const openValue = db.prepare(`
-    SELECT IFNULL(SUM(value), 0) AS v FROM leads
-    WHERE stage NOT IN ('converted', 'junk') ${mine ? 'AND owner_id = ?' : ''}
-  `).get(...scopeParams).v;
+  db.prepare('SELECT stage, COUNT(*) AS c FROM leads GROUP BY stage').all()
+    .forEach((row) => { byStage[row.stage] = row.c; totalLeads += row.c; });
 
   const today = todayLocal();
-  const todayFollowups = db.prepare(`
-    SELECT f.*, l.name AS lead_name FROM followups f JOIN leads l ON l.id = f.lead_id
-    WHERE substr(f.start_at, 1, 10) = ? ${mine ? 'AND f.user_id = ?' : ''}
-    ORDER BY f.start_at
-  `).all(today, ...scopeParams);
+  const count = (sql, ...params) => db.prepare(sql).get(...params).c;
+  const data = {
+    totalLeads,
+    byStage,
+    newThisMonth: count('SELECT COUNT(*) AS c FROM leads WHERE substr(created_at, 1, 7) = ?', today.slice(0, 7)),
+    // Leads at Appointment with their next open follow-up, which holds the date and time.
+    appointments: db.prepare(`
+      SELECT l.id, l.name, (SELECT MIN(f.start_at) FROM followups f
+        WHERE f.lead_id = l.id AND f.done = 0 AND substr(f.start_at, 1, 10) >= ?) AS at
+      FROM leads l WHERE l.stage = 'appointment' ORDER BY at IS NULL, at
+    `).all(today),
+    quotationsPending: db.prepare(`
+      SELECT id, name FROM leads WHERE stage = 'quotation' AND quotation_status = 'yet_to_be' ORDER BY updated_at
+    `).all(),
+    activeProjects: count('SELECT COUNT(*) AS c FROM sales WHERE completed_on IS NULL'),
+    completedProjects: count('SELECT COUNT(*) AS c FROM sales WHERE completed_on IS NOT NULL'),
+    activeEmployees: count('SELECT COUNT(*) AS c FROM users WHERE active = 1'),
+    followupsToday: count('SELECT COUNT(*) AS c FROM followups WHERE done = 0 AND substr(start_at, 1, 10) = ?', today),
+    followupsOverdue: count('SELECT COUNT(*) AS c FROM followups WHERE done = 0 AND substr(start_at, 1, 10) < ?', today),
+    sources: db.prepare(`
+      SELECT IFNULL(NULLIF(trim(source), ''), 'Not set') AS label, COUNT(*) AS value
+      FROM leads GROUP BY label COLLATE NOCASE ORDER BY value DESC LIMIT 6
+    `).all(),
+    owners: db.prepare(`
+      SELECT u.name AS label, COUNT(*) AS value, SUM(l.stage = 'converted') AS converted
+      FROM leads l JOIN users u ON u.id = l.owner_id GROUP BY u.id ORDER BY value DESC LIMIT 6
+    `).all(),
+  };
 
-  const recentLeads = db.prepare(`
-    SELECT l.id, l.name, l.company, l.stage, l.value, l.updated_at, u.name AS owner_name
-    FROM leads l JOIN users u ON u.id = l.owner_id
-    ${mine ? 'WHERE l.owner_id = ?' : ''}
-    ORDER BY l.updated_at DESC LIMIT 6
-  `).all(...scopeParams);
-
-  res.json({
-    totalLeads, byStage, openValue, month: monthSales,
-    todayFollowups, recentLeads,
-    employees: req.user.role === 'admin'
-      ? db.prepare('SELECT COUNT(*) AS c FROM users WHERE active = 1').get().c : null,
-  });
+  if (isSuper(req.user)) {
+    const sums = (table, dateCol) => new Map(db.prepare(
+      `SELECT substr(${dateCol}, 1, 7) AS month, SUM(amount) AS total, COUNT(*) AS n FROM ${table} GROUP BY month`
+    ).all().map((row) => [row.month, row]));
+    const sales = sums('sales', 'closed_on');
+    const spent = sums('expenses', 'spent_on');
+    const all = (map, key) => [...map.values()].reduce((sum, row) => sum + row[key], 0);
+    const of = (map, month) => (map.get(month) || { total: 0 }).total;
+    const month = today.slice(0, 7);
+    data.finance = {
+      revenue: all(sales, 'total'),
+      deals: all(sales, 'n'),
+      revenueMonth: of(sales, month),
+      expenses: all(spent, 'total'),
+      expensesMonth: of(spent, month),
+      openValue: count("SELECT IFNULL(SUM(value), 0) AS c FROM leads WHERE stage NOT IN ('converted', 'junk')"),
+      months: lastMonths(6).map((m) => ({ month: m, revenue: of(sales, m), expenses: of(spent, m) })),
+    };
+  }
+  res.json(data);
 });
 
 // A simple directory for owner pickers (admins assign, sales see themselves).
 app.get('/api/team', requireAuth, (req, res) => {
-  if (req.user.role !== 'admin') return res.json([publicUser(req.user)]);
+  if (!isAdmin(req.user)) return res.json([publicUser(req.user)]);
   res.json(db.prepare('SELECT id, name, email, role FROM users WHERE active = 1 ORDER BY name').all());
 });
 
@@ -1382,7 +1620,7 @@ app.listen(PORT, () => {
   if (!process.env.DATA_DIR && process.env.NODE_ENV === 'production') {
     console.warn('DATA_DIR is not set: data.db is inside the app folder and may be lost on the next deploy.');
   }
-  if (userCount() === 0) console.log('No users yet — the first account you register becomes the admin.');
+  if (userCount() === 0) console.log('No users yet — the first account you register becomes the Super Admin.');
   if (mailer) {
     mailer.verify()
       .then(() => console.log(`Verification codes are emailed from ${MAIL_FROM}.`))
